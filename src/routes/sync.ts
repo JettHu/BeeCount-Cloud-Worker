@@ -6,6 +6,8 @@ import { HttpError, json, nowIso, parseJson, toInt } from '../lib/util';
 import { createLedger, getLedgerByExternal, listAccessibleLedgers, type LedgerRow } from '../lib/ledger';
 import { buildSnapshot } from '../lib/snapshot';
 import { applyPush } from '../lib/push';
+import { extractClientAppVersion, isVersionBelow, resolveVersionPolicy } from '../version';
+import { recordSyncFailure, recordSyncRecovery } from '../services/sync-health';
 
 export const syncRoutes = new Hono<AppContext>();
 
@@ -26,14 +28,50 @@ function clampFuture(value: string, nowMs: number): string {
   return new Date(Math.min(t, nowMs + 5000)).toISOString();
 }
 
-async function requireDevice(env: AppContext['Bindings'], userId: string, deviceId: string): Promise<void> {
+async function loadDevice(env: AppContext['Bindings'], userId: string, deviceId: string): Promise<any> {
   const device = await one<any>(
     env.DB,
-    `SELECT id FROM devices WHERE id = ? AND user_id = ? AND revoked_at IS NULL`,
+    `SELECT id, app_version, platform FROM devices WHERE id = ? AND user_id = ? AND revoked_at IS NULL`,
     deviceId,
     userId,
   );
   if (!device) throw new HttpError(401, 'Invalid device');
+  return device;
+}
+
+/**
+ * 1.11.0 App 版本门控（对齐上游 sync_client_version_check）。
+ * header 优先；web 设备只按 header 校验，移动端无 header 时回退到落库版本。
+ */
+async function checkSyncClientVersion(
+  c: any,
+  userId: string,
+  deviceId: string | null,
+): Promise<Response | null> {
+  if (!deviceId) return null;
+  const device = await loadDevice(c.env, userId, deviceId);
+  const headerVersion = extractClientAppVersion((name: string) => c.req.header(name));
+  if (headerVersion && device.app_version !== headerVersion) {
+    await run(c.env.DB, `UPDATE devices SET app_version = ? WHERE id = ?`, headerVersion, device.id);
+    device.app_version = headerVersion;
+  }
+  let effective = headerVersion;
+  if (effective === null && (String(device.platform || '').trim().toLowerCase() !== 'web')) {
+    effective = device.app_version;
+  }
+  const policy = resolveVersionPolicy(c.env);
+  if (isVersionBelow(effective, policy.minAppVersion)) {
+    return json({
+      error: { code: 'APP_UPGRADE_REQUIRED', message: `BeeCount App ${policy.minAppVersion} or newer is required`, request_id: 'unknown' },
+      detail: `BeeCount App ${policy.minAppVersion} or newer is required`,
+      code: 'app_upgrade_required',
+      server_version: policy.version,
+      min_app_version: policy.minAppVersion,
+      recommended_app_version: policy.recommendedAppVersion,
+      client_app_version: effective,
+    }, 426);
+  }
+  return null;
 }
 
 /* ----------------------------------- push ----------------------------------- */
@@ -85,11 +123,19 @@ async function logPush(
 syncRoutes.post('/push', appWrite, async (c) => {
   const auth = c.get('auth');
   const body = await readBody(c);
+  const deviceId = body?.device_id ? String(body.device_id) : null;
+  const blocked = await checkSyncClientVersion(c, auth.user.id, deviceId);
+  if (blocked) return blocked;
   try {
     const result = await applyPush(c.env, auth.user, body as any);
     await logPush(c.env, auth.user.id, body, result, null);
+    if (result.accepted > 0) await recordSyncRecovery(c.env.DB, deviceId, 'push');
+    else if (result.rejected > 0) await recordSyncFailure(c.env.DB, deviceId, 'push', 'changes_rejected');
     return json(result);
   } catch (err: any) {
+    if (deviceId && (!err?.status || err.status >= 500)) {
+      await recordSyncFailure(c.env.DB, deviceId, 'push', 'server_error');
+    }
     await logPush(c.env, auth.user.id, body, null, String(err?.message || err).slice(0, 500));
     throw err;
   }
@@ -102,7 +148,10 @@ syncRoutes.get('/pull', anyRead, async (c) => {
   const deviceId = c.req.query('device_id') || null;
   const limit = Math.min(5000, Math.max(1, toInt(c.req.query('limit'), 1000)));
 
-  if (deviceId) await requireDevice(c.env, auth.user.id, deviceId);
+  if (deviceId) {
+    const blocked = await checkSyncClientVersion(c, auth.user.id, deviceId);
+    if (blocked) return blocked;
+  }
 
   const ledgers = await listAccessibleLedgers(c.env, auth.user.id);
   const ledgerById = new Map(ledgers.map((l) => [l.id, l.external_id]));
@@ -196,6 +245,11 @@ syncRoutes.get('/pull', anyRead, async (c) => {
 /* ----------------------------------- full ----------------------------------- */
 syncRoutes.get('/full', anyRead, async (c) => {
   const auth = c.get('auth');
+  const deviceId = c.req.query('device_id') || null;
+  if (deviceId) {
+    const blocked = await checkSyncClientVersion(c, auth.user.id, deviceId);
+    if (blocked) return blocked;
+  }
   const externalId = String(c.req.query('ledger_id') || '');
   if (!externalId) throw new HttpError(422, 'ledger_id is required');
   const ledgers = await listAccessibleLedgers(c.env, auth.user.id);

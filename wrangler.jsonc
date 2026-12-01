@@ -39,10 +39,12 @@
   },
   "vars": {
     "APP_NAME": "BeeCount Cloud",
-    "APP_VERSION": "1.9.0-worker.2",
+    "APP_VERSION": "1.11.0-worker.0",
     "ACCESS_TOKEN_TTL": "1800",
     "REFRESH_TOKEN_TTL_DAYS": "30",
-    "ALLOW_REGISTRATION": "false"
+    "ALLOW_REGISTRATION": "false",
+    "MIN_APP_VERSION": "4.0.0",
+    "RECOMMENDED_APP_VERSION": "4.1.0"
   },
   "observability": { "enabled": true }
 }

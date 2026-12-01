@@ -5,6 +5,7 @@ import { all, one, run } from '../lib/db';
 import { onlineUserCount } from '../lib/changes';
 import { buildSnapshot } from '../lib/snapshot';
 import { HttpError, json, nowIso, normalizeEmail, parseJson, sha256Hex, toInt, uuid } from '../lib/util';
+import { deleteOrphanCategory, listCategoryParentIssues } from '../services/category-orphans';
 
 export const adminRoutes = new Hono<AppContext>();
 adminRoutes.use('*', authMiddleware(), requireAdmin());
@@ -344,6 +345,22 @@ adminRoutes.get('/data-cleanup/scan', async (c) => {
       extra: { ledger_id: b.ledger_id, sync_id: syncId },
     });
   }
+  const categoryIssues = await listCategoryParentIssues(c.env.DB);
+  for (const issue of categoryIssues) {
+    const parentLabel = issue.parent_name || issue.parent_id;
+    const subtitle = parentLabel
+      ? `找不到父分类「${parentLabel}」`
+      : '未关联父分类';
+    dbOrphans.push({
+      type: 'category_missing_parent',
+      title: `子分类「${issue.name || issue.sync_id.slice(0, 8)}」`,
+      subtitle: issue.referenced ? `${subtitle} · 仍有数据引用，请先迁移` : issue.parent_deleted ? `${subtitle} · 已确认父分类删除` : `${subtitle} · 请核对父子关系`,
+      row_id: `${issue.user_id}:${issue.sync_id}`,
+      sync_id: issue.sync_id,
+      can_clean: !!issue.parent_deleted && !issue.referenced,
+      extra: { user_id: issue.user_id, sync_id: issue.sync_id, source_change_id: issue.source_change_id },
+    });
+  }
   const attachmentNoRef = await all<any>(
     c.env.DB,
     `SELECT id, file_name, size, r2_key FROM attachments a
@@ -379,7 +396,17 @@ adminRoutes.post('/data-cleanup/clean', async (c) => {
     const recordKey = cleanupRecordKey(record);
     try {
       const type = String(record.type);
-      if (type === 'tx_missing_category') {
+      if (type === 'category_missing_parent') {
+        const extra = record.extra && typeof record.extra === 'object' ? record.extra : {};
+        const userId = String(extra.user_id || '');
+        const syncId = String(record.sync_id || '');
+        const sourceChangeId = Number(extra.source_change_id);
+        if (!userId || !syncId || !Number.isInteger(sourceChangeId)) throw new Error('record is missing scan revision');
+        const result = await deleteOrphanCategory(c.env.DB, {
+          userId, syncId, sourceChangeId, actorUserId: c.get('auth').user.id,
+        });
+        if (result !== 'deleted') throw new Error('分类已变化、父分类删除未确认或仍有引用，请重新扫描');
+      } else if (type === 'tx_missing_category') {
         const { ledgerId, syncId } = ledgerSyncOf(record);
         if (!syncId) throw new Error('record is missing sync_id');
         if (ledgerId) await run(c.env.DB, `UPDATE read_tx SET category_sync_id = NULL, category_name = NULL WHERE ledger_id = ? AND sync_id = ?`, ledgerId, syncId);

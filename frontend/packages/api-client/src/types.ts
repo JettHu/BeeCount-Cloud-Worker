@@ -480,6 +480,7 @@ export type DataCleanupOrphanType =
   | 'attachment_file_missing'
   | 'disk_file_no_ref'
   | 'tx_ref_broken_attachment'
+  | 'category_missing_parent'
 
 export type DataCleanupRecord = {
   type: DataCleanupOrphanType | string
@@ -490,6 +491,7 @@ export type DataCleanupRecord = {
   sync_id?: string | null
   file_path?: string | null
   size_bytes?: number | null
+  can_clean?: boolean
   extra?: Record<string, unknown> | null
 }
 

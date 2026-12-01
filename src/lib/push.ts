@@ -79,7 +79,7 @@ function envelopeLedgerId(ch: any): string {
 export async function applyPush(
   env: Env,
   user: AuthUser,
-  body: { device_id?: string; changes?: Incoming[] },
+  body: { device_id?: string; changes?: Incoming[]; return_results?: boolean },
 ): Promise<{
   accepted: number;
   rejected: number;
@@ -87,6 +87,7 @@ export async function applyPush(
   conflict_count: number;
   conflict_samples: any[];
   skip_samples: any[];
+  results?: any[];
   server_cursor: number;
   server_timestamp: string;
 }> {
@@ -103,6 +104,8 @@ export async function applyPush(
   const nowMs = Date.now();
   const now = new Date(nowMs).toISOString();
   const changes = Array.isArray(body.changes) ? body.changes : [];
+  const returnResults = body.return_results === true;
+  const results: any[] = changes.map(() => ({ status: 'rejected', change_id: null, reason: null }));
 
   // 1. Resolve ledgers once.
   const ledgers = await listAccessibleLedgers(env, user.id);
@@ -122,13 +125,14 @@ export async function applyPush(
 
   // 2. One batch for all LWW heads.
   const lwwStatements: D1PreparedStatement[] = [];
-  const routable: (Incoming & { ledger: LedgerRow | null; userGlobal: boolean })[] = [];
+  const routable: (Incoming & { ledger: LedgerRow | null; userGlobal: boolean; index: number })[] = [];
   // Reasons a change was dropped are surfaced instead of vanishing silently: a
   // stuck mobile outbox is otherwise impossible to diagnose from the server.
   const skippedSamples: any[] = [];
   let skipped = 0;
-  const noteSkip = (reason: string, ch: any) => {
+  const noteSkip = (reason: string, ch: any, index?: number) => {
     skipped++;
+    if (index !== undefined && results[index]) results[index].reason = reason;
     const sample = {
       reason,
       ledgerId: ch?.ledger_id ?? null,
@@ -142,9 +146,10 @@ export async function applyPush(
   // A budget/transaction may arrive before (or without) its ledger id; when a
   // client owns exactly one ledger, attach it there instead of dropping it.
   const soleLedger = byExternal.size === 1 ? [...byExternal.values()][0] : null;
-  for (const ch of changes) {
+  for (let changeIndex = 0; changeIndex < changes.length; changeIndex++) {
+    const ch = changes[changeIndex];
     if (!ch?.entity_type || !ch?.entity_sync_id) {
-      noteSkip('missing_entity_fields', ch);
+      noteSkip('missing_entity_fields', ch, changeIndex);
       continue;
     }
     // Scope is derived from the entity type (as the reference server does): a
@@ -155,35 +160,69 @@ export async function applyPush(
       let ext = envelopeLedgerId(ch);
       if (!ext && soleLedger) ext = soleLedger.external_id;
       if (!ext) {
-        noteSkip('missing_ledger_id', ch);
+        noteSkip('missing_ledger_id', ch, changeIndex);
         continue;
       }
       ledger = byExternal.get(ext) || null;
       if (!ledger) {
-        noteSkip('unknown_ledger', ch);
+        noteSkip('unknown_ledger', ch, changeIndex);
         continue;
       }
       if ((ledger.role || 'owner') !== 'owner' && (ch.entity_type === 'ledger' || ch.entity_type === 'ledger_snapshot')) {
-        noteSkip('ledger_meta_requires_owner', ch);
+        noteSkip('ledger_meta_requires_owner', ch, changeIndex);
         continue;
       }
     }
-    routable.push({ ...ch, ledger, userGlobal });
+    routable.push({ ...ch, ledger, userGlobal, index: changeIndex });
     lwwStatements.push(
       userGlobal
         ? env.DB.prepare(
-            `SELECT change_id, updated_at, updated_by_device_id FROM sync_changes
+            `SELECT change_id, updated_at, updated_by_device_id, action FROM sync_changes
              WHERE user_id=? AND scope='user' AND entity_type=? AND entity_sync_id=?
              ORDER BY change_id DESC LIMIT 1`,
           ).bind(user.id, ch.entity_type, ch.entity_sync_id)
         : env.DB.prepare(
-            `SELECT change_id, updated_at, updated_by_device_id FROM sync_changes
+            `SELECT change_id, updated_at, updated_by_device_id, action FROM sync_changes
              WHERE ledger_id=? AND entity_type=? AND entity_sync_id=?
              ORDER BY change_id DESC LIMIT 1`,
           ).bind(ledger!.id, ch.entity_type, ch.entity_sync_id),
     );
   }
   const lww = lwwStatements.length ? await env.DB.batch(lwwStatements) : [];
+
+  // 2b. Transactions retired by a cross-ledger move must never be resurrected
+  // by an old device replaying its pre-move outbox.
+  const retired = new Set<string>();
+  const txRoutable = routable.filter((ch) => ch.ledger && ch.entity_type === 'transaction');
+  if (txRoutable.length) {
+    const ledgerIds = [...new Set(txRoutable.map((ch) => ch.ledger!.id))];
+    const syncIds = [...new Set(txRoutable.map((ch) => ch.entity_sync_id))];
+    const rows = await all<any>(
+      env.DB,
+      `SELECT ledger_id, sync_id FROM transaction_move_retirements
+       WHERE ledger_id IN (${ledgerIds.map(() => '?').join(',')})
+         AND sync_id IN (${syncIds.map(() => '?').join(',')})`,
+      ...ledgerIds,
+      ...syncIds,
+    );
+    for (const row of rows) retired.add(`${row.ledger_id}:${row.sync_id}`);
+  }
+
+  // 2c. Durable per-operation receipts (1.11.0). A retry with the same
+  // operation_id must not append a second change.
+  const opIds = [...new Set(routable.map((ch: any) => ch.operation_id).filter(Boolean))];
+  const opReceipts = new Map<string, any>();
+  if (opIds.length) {
+    const rows = await all<any>(
+      env.DB,
+      `SELECT operation_id, change_id, ledger_id, entity_type, entity_sync_id, action
+       FROM sync_operation_receipts WHERE device_id = ?
+         AND operation_id IN (${opIds.map(() => '?').join(',')})`,
+      deviceId,
+      ...opIds,
+    );
+    for (const row of rows) opReceipts.set(row.operation_id, row);
+  }
 
   // 3. Decide winners.
   const winners: (Omit<Accepted, 'changeId'> & { changeId?: number; replay?: boolean })[] = [];
@@ -192,9 +231,51 @@ export async function applyPush(
   const conflictSamples: any[] = [];
   for (let i = 0; i < routable.length; i++) {
     const ch = routable[i];
+    if (ch.ledger && ch.entity_type === 'transaction' && retired.has(`${ch.ledger.id}:${ch.entity_sync_id}`)) {
+      rejected++;
+      conflictCount++;
+      results[ch.index] = { status: 'conflict', change_id: null, reason: 'transaction_moved' };
+      if (conflictSamples.length < 20) {
+        conflictSamples.push({
+          reason: 'transaction_moved',
+          ledgerId: ch.ledger.external_id,
+          entityType: 'transaction',
+          entitySyncId: ch.entity_sync_id,
+        });
+      }
+      continue;
+    }
     const latest = lww[i]?.results?.[0] as any | undefined;
     const incomingAt = new Date(Math.min(Date.parse(iso(ch.updated_at, now)) || nowMs, nowMs + 5000)).toISOString();
     const action: 'upsert' | 'delete' = ch.action === 'delete' ? 'delete' : 'upsert';
+    const opId = (ch as any).operation_id as string | undefined;
+    if (opId) {
+      const previous = opReceipts.get(opId);
+      if (previous) {
+        const expectedLedger = ch.ledger?.id ?? null;
+        if (previous.entity_type !== ch.entity_type || previous.entity_sync_id !== ch.entity_sync_id
+          || previous.action !== action || (previous.ledger_id ?? null) !== expectedLedger) {
+          rejected++;
+          results[ch.index] = { status: 'rejected', change_id: null, reason: 'operation_identity_mismatch' };
+          continue;
+        }
+        const payload = ch.payload && typeof ch.payload === 'object' ? { ...ch.payload } : {};
+        winners.push({
+          index: ch.index, raw: { ...ch, action }, ledger: ch.ledger, userGlobal: ch.userGlobal,
+          payload, updatedAt: incomingAt, changeId: Number(previous.change_id), replay: true,
+        } as any);
+        results[ch.index] = { status: 'accepted', change_id: Number(previous.change_id), reason: null };
+        continue;
+      }
+    }
+    if ((ch as any).restore_after_change_id != null) {
+      const expected = Number((ch as any).restore_after_change_id);
+      if (!latest || latest.action !== 'delete' || Number(latest.change_id) !== expected || action !== 'upsert') {
+        rejected++;
+        results[ch.index] = { status: 'rejected', change_id: latest?.change_id ?? null, reason: 'restore_version_mismatch' };
+        continue;
+      }
+    }
     if (latest) {
       const existingAt = iso(latest.updated_at, now);
       const existingDevice = latest.updated_by_device_id || '';
@@ -202,6 +283,7 @@ export async function applyPush(
       if (cmp > 0 || (cmp === 0 && existingDevice > deviceId)) {
         rejected++;
         conflictCount++;
+        results[ch.index] = { status: 'conflict', change_id: Number(latest.change_id), reason: 'lww_rejected_older_change' };
         if (conflictSamples.length < 20) {
           conflictSamples.push({
             reason: 'lww_rejected_older_change',
@@ -222,7 +304,7 @@ export async function applyPush(
           if (!payload.createdByUserId) payload.createdByUserId = user.id;
         }
         winners.push({
-          index: i,
+          index: ch.index,
           raw: { ...ch, action },
           ledger: ch.ledger,
           userGlobal: ch.userGlobal,
@@ -239,7 +321,7 @@ export async function applyPush(
       if (!payload.updatedByUserId) payload.updatedByUserId = user.id;
       if (!payload.createdByUserId) payload.createdByUserId = user.id;
     }
-    winners.push({ index: i, raw: { ...ch, action }, ledger: ch.ledger, userGlobal: ch.userGlobal, payload, updatedAt: incomingAt });
+    winners.push({ index: ch.index, raw: { ...ch, action }, ledger: ch.ledger, userGlobal: ch.userGlobal, payload, updatedAt: incomingAt });
   }
 
   if (!winners.length) {
@@ -252,6 +334,7 @@ export async function applyPush(
       conflict_count: conflictCount,
       conflict_samples: conflictSamples,
       skip_samples: skippedSamples,
+      ...(returnResults ? { results } : {}),
       server_cursor: maxCursor,
       server_timestamp: now,
     };
@@ -265,6 +348,9 @@ export async function applyPush(
     ...w,
     changeId: w.replay ? (w.changeId as number) : start + offset++,
   }));
+  for (const a of accepted) {
+    results[a.index] = { status: 'accepted', change_id: a.changeId, reason: null };
+  }
   const insertStatements = accepted.filter((a) => !a.replay).map((a) =>
     env.DB.prepare(
       `INSERT INTO sync_changes
@@ -286,6 +372,26 @@ export async function applyPush(
       now,
     ),
   );
+  for (const a of accepted) {
+    const opId = (a.raw as any).operation_id;
+    if (!opId || a.replay) continue;
+    insertStatements.push(
+      env.DB.prepare(
+        `INSERT INTO sync_operation_receipts
+         (device_id, operation_id, change_id, ledger_id, entity_type, entity_sync_id, action)
+         VALUES (?,?,?,?,?,?,?)
+         ON CONFLICT(device_id, operation_id) DO NOTHING`,
+      ).bind(
+        deviceId,
+        String(opId),
+        a.changeId,
+        a.userGlobal ? null : a.ledger!.id,
+        a.raw.entity_type,
+        a.raw.entity_sync_id,
+        a.raw.action,
+      ),
+    );
+  }
 
   // 5. Projection statements.
   const projectionStatements: D1PreparedStatement[] = [];
@@ -538,6 +644,7 @@ export async function applyPush(
     conflict_count: conflictCount,
     conflict_samples: conflictSamples,
     skip_samples: skippedSamples,
+    ...(returnResults ? { results } : {}),
     server_cursor: maxCursor,
     server_timestamp: now,
   };

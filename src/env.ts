@@ -6,6 +6,8 @@ export interface Env {
   JWT_SECRET?: string;
   APP_NAME?: string;
   APP_VERSION?: string;
+  MIN_APP_VERSION?: string;
+  RECOMMENDED_APP_VERSION?: string;
   ACCESS_TOKEN_TTL?: string;
   REFRESH_TOKEN_TTL_DAYS?: string;
   AI_BASE_URL?: string;

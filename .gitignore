@@ -10,3 +10,4 @@ frontend/apps/web/dist/
 .env
 .dev.vars
 coverage/
+backups/

@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import type { AppContext } from '../lib/auth';
 import { authMiddleware, SCOPE_APP_WRITE, SCOPE_WEB_WRITE, requireScopes } from '../lib/auth';
-import { all, one, run } from '../lib/db';
+import { all, one, reserveChangeIds, run } from '../lib/db';
 import { appendChange, broadcastToLedger, broadcastToUser } from '../lib/changes';
 import { HttpError, json, nowIso, parseJson, toFloat, toInt, uuid } from '../lib/util';
 import { createLedger, getLedgerByExternal, requireLedger, type LedgerRow } from '../lib/ledger';
@@ -851,4 +851,277 @@ writeRoutes.delete('/exchange-rate-overrides', async (c) => {
   const payload = { baseCurrency: base, quoteCurrency: quote };
   const changeId = await emitUser(c.env, auth.user.id, 'exchange_rate_override', row.sync_id || newSyncId('rate'), 'delete', payload, deviceIdOf(c));
   return json({ ok: true, deleted: true, new_change_id: changeId });
+});
+
+/* ------------------------- cross-ledger transaction move ---------------------- */
+
+type MoveLedger = LedgerRow;
+
+async function moveLedgers(
+  env: AppContext['Bindings'],
+  userId: string,
+  sourceExternalId: string,
+  targetExternalId: string,
+): Promise<{ source: MoveLedger; target: MoveLedger }> {
+  if (sourceExternalId === targetExternalId) throw new HttpError(409, 'MOVE_SAME_LEDGER');
+  const source = await getLedgerByExternal(env, userId, sourceExternalId);
+  const target = await getLedgerByExternal(env, userId, targetExternalId);
+  if (!source || !target) throw new HttpError(404, 'Ledger not found');
+  if (source.user_id !== userId || target.user_id !== userId || source.role !== 'owner' || target.role !== 'owner') {
+    throw new HttpError(403, 'MOVE_REQUIRES_OWNER');
+  }
+  const { countMembers } = await import('../lib/ledger');
+  if ((await countMembers(env, source.id)) > 1 || (await countMembers(env, target.id)) > 1) {
+    throw new HttpError(409, 'MOVE_REQUIRES_PRIVATE_LEDGERS');
+  }
+  if (String(source.currency || 'CNY').toUpperCase() !== String(target.currency || 'CNY').toUpperCase()) {
+    throw new HttpError(409, 'MOVE_REQUIRES_SAME_CURRENCY');
+  }
+  return { source, target };
+}
+
+async function loadMoveRows(
+  env: AppContext['Bindings'],
+  ledgerId: string,
+  syncIds: string[],
+): Promise<Map<string, any>> {
+  const found = new Map<string, any>();
+  const unique = [...new Set(syncIds)];
+  for (let i = 0; i < unique.length; i += 80) {
+    const chunk = unique.slice(i, i + 80);
+    const rows = await all<any>(
+      env.DB,
+      `SELECT * FROM read_tx WHERE ledger_id = ? AND sync_id IN (${chunk.map(() => '?').join(',')})`,
+      ledgerId,
+      ...chunk,
+    );
+    for (const row of rows) found.set(row.sync_id, row);
+  }
+  return found;
+}
+
+async function validateMoveAttachments(
+  env: AppContext['Bindings'],
+  userId: string,
+  rows: any[],
+): Promise<void> {
+  const ids = new Set<string>();
+  for (const row of rows) {
+    for (const item of parseJson<any[]>(row.attachments_json, [])) {
+      const id = item && typeof item === 'object' ? item.cloudFileId : null;
+      if (typeof id === 'string' && id) ids.add(id);
+    }
+  }
+  if (!ids.size) return;
+  const list = [...ids];
+  for (let i = 0; i < list.length; i += 80) {
+    const chunk = list.slice(i, i + 80);
+    const found = await all<any>(
+      env.DB,
+      `SELECT id FROM attachments WHERE user_id = ? AND kind = 'transaction' AND id IN (${chunk.map(() => '?').join(',')})`,
+      userId,
+      ...chunk,
+    );
+    const got = new Set(found.map((r) => r.id));
+    for (const id of chunk) if (!got.has(id)) throw new HttpError(409, 'MOVE_ATTACHMENT_MISSING');
+  }
+}
+
+function movePayload(row: any, targetExternalId: string, txIndex: number, userId: string): Record<string, any> {
+  const payload: Record<string, any> = {
+    syncId: row.sync_id,
+    type: row.tx_type,
+    amount: row.amount,
+    happenedAt: row.happened_at,
+    txIndex,
+    excludeFromStats: !!row.exclude_from_stats,
+    excludeFromBudget: !!row.exclude_from_budget,
+    ledgerSyncId: targetExternalId,
+    createdByUserId: row.created_by_user_id || userId,
+    updatedByUserId: userId,
+  };
+  if (row.note != null) payload.note = row.note;
+  if (row.category_sync_id) payload.categoryId = row.category_sync_id;
+  if (row.category_name) payload.categoryName = row.category_name;
+  if (row.category_kind) payload.categoryKind = row.category_kind;
+  if (row.account_sync_id) payload.accountId = row.account_sync_id;
+  if (row.account_name) payload.accountName = row.account_name;
+  if (row.from_account_sync_id) payload.fromAccountId = row.from_account_sync_id;
+  if (row.from_account_name) payload.fromAccountName = row.from_account_name;
+  if (row.to_account_sync_id) payload.toAccountId = row.to_account_sync_id;
+  if (row.to_account_name) payload.toAccountName = row.to_account_name;
+  if (row.tags_csv) payload.tags = row.tags_csv;
+  const tagIds = parseJson<string[]>(row.tag_sync_ids_json, []);
+  if (tagIds.length) payload.tagIds = tagIds;
+  const attachments = parseJson<any[]>(row.attachments_json, []);
+  if (attachments.length) payload.attachments = attachments;
+  if (row.currency_code) payload.currencyCode = row.currency_code;
+  if (row.native_amount != null) payload.nativeAmount = row.native_amount;
+  return payload;
+}
+
+writeRoutes.post('/ledgers/:id/transactions/batch/move/prepare', async (c) => {
+  const auth = c.get('auth');
+  const sourceExternalId = c.req.param('id');
+  const body = await readBody(c);
+  const targetExternalId = String(body.target_ledger_id || '');
+  const ids: string[] = Array.isArray(body.transaction_ids) ? body.transaction_ids.map((v: any) => String(v)) : [];
+  if (!targetExternalId || !ids.length) throw new HttpError(422, 'target_ledger_id and transaction_ids are required');
+  if (new Set(ids).size !== ids.length) throw new HttpError(422, 'MOVE_DUPLICATE_SELECTION');
+  const { source } = await moveLedgers(c.env, auth.user.id, sourceExternalId, targetExternalId);
+  const rows = await loadMoveRows(c.env, source.id, ids);
+  if (rows.size !== ids.length) throw new HttpError(409, 'MOVE_SOURCE_CHANGED');
+  const ordered = ids.map((id) => rows.get(id));
+  await validateMoveAttachments(c.env, auth.user.id, ordered);
+  return json(ordered.map((row) => ({
+    sync_id: row.sync_id,
+    revision: Number(row.source_change_id || 0),
+    transaction: movePayload(row, targetExternalId, Number(row.tx_index || 0), auth.user.id),
+  })));
+});
+
+writeRoutes.post('/ledgers/:id/transactions/batch/move', async (c) => {
+  const auth = c.get('auth');
+  const userId = auth.user.id;
+  const sourceExternalId = c.req.param('id');
+  const body = await readBody(c);
+  const operationId = String(c.req.header('idempotency-key') || '');
+  const deviceId = String(c.req.header('x-device-id') || '');
+  if (!operationId || !deviceId) throw new HttpError(422, 'Idempotency-Key and X-Device-ID headers required');
+  if (!/^[0-9a-fA-F-]{36}$/.test(operationId)) throw new HttpError(422, 'Invalid Idempotency-Key');
+  const device = await one<any>(
+    c.env.DB,
+    `SELECT id FROM devices WHERE id = ? AND user_id = ? AND revoked_at IS NULL`,
+    deviceId,
+    userId,
+  );
+  if (!device) throw new HttpError(401, 'Invalid device');
+
+  const targetExternalId = String(body.target_ledger_id || '');
+  const items: { sync_id: string; revision: number }[] = Array.isArray(body.items)
+    ? body.items.map((v: any) => ({ sync_id: String(v.sync_id || ''), revision: Number(v.revision || 0) }))
+    : [];
+  if (!targetExternalId || !items.length) throw new HttpError(422, 'target_ledger_id and items are required');
+  if (items.some((v) => !v.sync_id)) throw new HttpError(422, 'items.sync_id is required');
+  if (items.length > 100) throw new HttpError(422, 'MOVE_TOO_MANY_ITEMS');
+
+  const requestHash = await sha256Hex(JSON.stringify({
+    method: 'POST',
+    path: `/ledgers/${sourceExternalId}/transactions/batch/move`,
+    body: { target_ledger_id: targetExternalId, items },
+  }));
+  const replay = await one<any>(
+    c.env.DB,
+    `SELECT request_hash, result_json FROM transaction_move_receipts WHERE user_id = ? AND operation_id = ?`,
+    userId,
+    operationId,
+  );
+  if (replay) {
+    if (replay.request_hash !== requestHash) throw new HttpError(409, 'MOVE_OPERATION_REUSED');
+    return json(parseJson(replay.result_json, {}));
+  }
+
+  const { source, target } = await moveLedgers(c.env, userId, sourceExternalId, targetExternalId);
+  const ids = items.map((v) => v.sync_id);
+  if (new Set(ids).size !== ids.length) throw new HttpError(422, 'MOVE_DUPLICATE_SELECTION');
+  const rows = await loadMoveRows(c.env, source.id, ids);
+  if (rows.size !== ids.length) throw new HttpError(409, 'MOVE_SOURCE_CHANGED');
+  for (const item of items) {
+    if (Number(rows.get(item.sync_id)?.source_change_id || 0) !== item.revision) {
+      throw new HttpError(409, 'MOVE_SOURCE_CHANGED');
+    }
+  }
+  await validateMoveAttachments(c.env, userId, ids.map((id) => rows.get(id)));
+
+  const maxRow = await one<{ n: number }>(c.env.DB, `SELECT COALESCE(MAX(tx_index),0) AS n FROM read_tx WHERE ledger_id = ?`, target.id);
+  const baseIndex = Number(maxRow?.n || 0);
+  const startChange = await reserveChangeIds(c.env.DB, items.length * 2);
+  const now = nowIso();
+  const statements: D1PreparedStatement[] = [];
+  const moved: { source_sync_id: string; target_sync_id: string }[] = [];
+  const targetChangeIds: number[] = [];
+  const sourceChangeIds: number[] = [];
+
+  items.forEach((item, index) => {
+    const row = rows.get(item.sync_id)!;
+    const newId = newSyncId('tx');
+    const targetIndex = baseIndex + index + 1;
+    const targetChangeId = startChange + index * 2;
+    const sourceChangeId = targetChangeId + 1;
+    const payload = movePayload(row, target.external_id, targetIndex, userId);
+    payload.syncId = newId;
+    targetChangeIds.push(targetChangeId);
+    sourceChangeIds.push(sourceChangeId);
+
+    statements.push(c.env.DB.prepare(
+      `INSERT INTO sync_changes
+       (change_id,user_id,ledger_id,scope,entity_type,entity_sync_id,action,payload_json,updated_at,
+        updated_by_device_id,updated_by_user_id,created_at)
+       VALUES (?,?,?, 'ledger', 'transaction', ?, 'upsert', ?, ?, ?, ?, ?)`,
+    ).bind(targetChangeId, userId, target.id, newId, JSON.stringify(payload), now, deviceId, userId, now));
+
+    statements.push(c.env.DB.prepare(
+      `INSERT INTO read_tx
+       (ledger_id,sync_id,tx_type,amount,happened_at,note,category_sync_id,category_name,category_kind,
+        account_sync_id,account_name,from_account_sync_id,from_account_name,to_account_sync_id,to_account_name,
+        tags_csv,tag_sync_ids_json,attachments_json,tx_index,currency_code,native_amount,
+        exclude_from_stats,exclude_from_budget,created_by_user_id,last_edited_by_user_id,source_change_id)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ).bind(
+      target.id, newId, row.tx_type, row.amount, row.happened_at, row.note,
+      row.category_sync_id, row.category_name, row.category_kind,
+      row.account_sync_id, row.account_name, row.from_account_sync_id, row.from_account_name,
+      row.to_account_sync_id, row.to_account_name, row.tags_csv, row.tag_sync_ids_json,
+      row.attachments_json, targetIndex, row.currency_code, row.native_amount,
+      row.exclude_from_stats, row.exclude_from_budget, row.created_by_user_id || userId,
+      userId, targetChangeId,
+    ));
+
+    statements.push(c.env.DB.prepare(
+      `INSERT INTO sync_changes
+       (change_id,user_id,ledger_id,scope,entity_type,entity_sync_id,action,payload_json,updated_at,
+        updated_by_device_id,updated_by_user_id,created_at)
+       VALUES (?,?,?, 'ledger', 'transaction', ?, 'delete', '{}', ?, 'server-transaction-move', ?, ?)`,
+    ).bind(sourceChangeId, userId, source.id, item.sync_id, now, userId, now));
+
+    statements.push(c.env.DB.prepare(
+      `DELETE FROM read_tx WHERE ledger_id = ? AND sync_id = ?`,
+    ).bind(source.id, item.sync_id));
+
+    statements.push(c.env.DB.prepare(
+      `DELETE FROM sync_changes
+       WHERE ledger_id = ? AND entity_type = 'transaction' AND entity_sync_id = ? AND action <> 'delete'`,
+    ).bind(source.id, item.sync_id));
+
+    statements.push(c.env.DB.prepare(
+      `INSERT INTO transaction_move_retirements (ledger_id, sync_id) VALUES (?, ?)
+       ON CONFLICT(ledger_id, sync_id) DO NOTHING`,
+    ).bind(source.id, item.sync_id));
+
+    moved.push({ source_sync_id: item.sync_id, target_sync_id: newId });
+  });
+
+  const result = {
+    operation_id: operationId,
+    items: moved,
+    attachment_ids: {},
+    server_timestamp: now,
+  };
+  statements.push(c.env.DB.prepare(
+    `INSERT INTO transaction_move_receipts (user_id, operation_id, request_hash, result_json)
+     VALUES (?,?,?,?)`,
+  ).bind(userId, operationId, requestHash, JSON.stringify(result)));
+
+  await c.env.DB.batch(statements);
+
+  const maxTargetChange = Math.max(...targetChangeIds);
+  const maxSourceChange = Math.max(...sourceChangeIds);
+  await broadcastToLedger(c.env, target.id, {
+    type: 'sync_change', ledgerId: target.external_id, serverCursor: maxTargetChange, serverTimestamp: now,
+  });
+  await broadcastToLedger(c.env, source.id, {
+    type: 'sync_change', ledgerId: source.external_id, serverCursor: maxSourceChange, serverTimestamp: now,
+  });
+  await run(c.env.DB, `UPDATE devices SET last_seen_at = ? WHERE id = ?`, now, deviceId);
+  return json(result);
 });

@@ -14,14 +14,25 @@ import { sharingRoutes } from './routes/sharing';
 import { adminRoutes } from './routes/admin';
 import { aiRoutes } from './routes/ai';
 import { mcpRoutes } from './routes/mcp';
+import { notificationRoutes } from './routes/notifications';
 import type { Env } from './env';
+import { resolveVersionPolicy } from './version';
 
 export { SyncHub } from './durable/sync-hub';
 
 const app = new Hono<AppContext>();
 const api = new Hono<AppContext>();
 
-api.get('/version', (c) => json({ name: c.env.APP_NAME || 'BeeCount Cloud', version: c.env.APP_VERSION || '1.9.0-worker.1' }));
+api.get('/version', (c) => {
+  const policy = resolveVersionPolicy(c.env);
+  return json({
+    name: c.env.APP_NAME || 'BeeCount Cloud',
+    version: policy.version,
+    min_app_version: policy.minAppVersion,
+    recommended_app_version: policy.recommendedAppVersion,
+    capabilities: ['transaction_move_v1'],
+  });
+});
 api.get('/web-config', () => json({ project_partnerships_enabled: false }));
 
 api.route('/auth', authRoutes);
@@ -33,6 +44,7 @@ api.route('/import', importRoutes);
 api.route('/admin', adminRoutes);
 api.route('/ai', aiRoutes);
 api.route('/mcp', mcpRoutes);
+api.route('/notifications', notificationRoutes);
 api.route('/', userRoutes);
 api.route('/', sharingRoutes);
 
