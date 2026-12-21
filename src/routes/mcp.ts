@@ -13,10 +13,11 @@
 import { Hono } from 'hono';
 import type { AppContext } from '../lib/auth';
 import type { AuthInfo } from '../env';
-import { authMiddleware } from '../lib/auth';
+import { authMiddleware, jwtSecret } from '../lib/auth';
 import { all, one } from '../lib/db';
-import { HttpError, nowIso, toFloat, toInt } from '../lib/util';
+import { HttpError, b64url, b64urlDecode, nowIso, sha256Hex, toFloat, toInt } from '../lib/util';
 import { listAccessibleLedgers, requireLedger, type LedgerRow } from '../lib/ledger';
+import { parseDateBoundary } from '../services/recurring';
 import { mapAccount, mapBudget, mapCategory, mapLedger, mapTag, mapTx } from '../lib/mappers';
 import {
   applyTxPatch,
@@ -142,6 +143,181 @@ function txForTool(row: any, ledger: LedgerRow) {
   return { ...mapTx(row), ledger_id: ledger.external_id, ledger_name: ledger.name };
 }
 
+
+/* ------------------------- 1.12 MCP query helpers -------------------------- */
+
+function stableJson(value: any): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((v) => (v === undefined ? 'null' : stableJson(v))).join(',')}]`;
+  const keys = Object.keys(value).filter((k) => value[k] !== undefined).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(value[k])}`).join(',')}}`;
+}
+
+function likeEscape(value: string): string {
+  return String(value).replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+}
+
+async function hmacSha256(secret: string, data: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
+  const key = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
+  );
+  const input = new Uint8Array(data);
+  const sig = await crypto.subtle.sign('HMAC', key, input);
+  return new Uint8Array(sig);
+}
+
+async function encodeCursor(secret: string, payload: Record<string, any>): Promise<string> {
+  const data = new TextEncoder().encode(stableJson(payload));
+  const sig = await hmacSha256(secret, data);
+  const out = new Uint8Array(sig.length + data.length);
+  out.set(sig, 0);
+  out.set(data, sig.length);
+  return b64url(out);
+}
+
+async function decodeCursor(secret: string, value: string): Promise<Record<string, any>> {
+  try {
+    const raw = b64urlDecode(value);
+    if (raw.length <= 32) throw new Error('short');
+    const sig = raw.slice(0, 32);
+    const data = raw.slice(32);
+    const expected = await hmacSha256(secret, data);
+    if (sig.length !== expected.length) throw new Error('sig');
+    let diff = 0;
+    for (let i = 0; i < sig.length; i++) diff |= sig[i] ^ expected[i];
+    if (diff !== 0) throw new Error('sig');
+    const parsed = JSON.parse(new TextDecoder().decode(data));
+    if (!parsed || typeof parsed !== 'object') throw new Error('shape');
+    return parsed;
+  } catch {
+    throw new ToolError('Invalid continuation cursor');
+  }
+}
+
+function mcpDateBoundary(value: string, timeZone: string, end: boolean): string {
+  try {
+    return new Date(parseDateBoundary(value, timeZone, end)).toISOString();
+  } catch (err: any) {
+    throw new ToolError(String(err?.detail || err?.message || err));
+  }
+}
+
+async function ledgerUserRevision(env: AppContext['Bindings'], ledgerId: string, userId: string): Promise<number> {
+  const row = await one<any>(
+    env.DB,
+    `SELECT COALESCE(MAX(change_id),0) AS n FROM sync_changes
+     WHERE ledger_id = ? OR (user_id = ? AND scope = 'user')`,
+    ledgerId, userId,
+  );
+  return Number(row?.n || 0);
+}
+
+type CategoryHierarchy = {
+  rows: any[];
+  byId: Map<string, any>;
+  byName: Map<string, any[]>;
+  children: Map<string, any[]>;
+};
+
+async function loadCategoryHierarchy(env: AppContext['Bindings'], userId: string): Promise<CategoryHierarchy> {
+  const rows = await all<any>(
+    env.DB,
+    `SELECT sync_id, name, kind, level, parent_sync_id, parent_name FROM user_categories WHERE user_id = ?`,
+    userId,
+  );
+  const byId = new Map<string, any>();
+  const byName = new Map<string, any[]>();
+  const rootsByNameKind = new Map<string, any[]>();
+  for (const row of rows) {
+    byId.set(String(row.sync_id), row);
+    const name = String(row.name || '').trim();
+    const kind = String(row.kind || '').trim();
+    if (!name) continue;
+    const list = byName.get(name) || [];
+    list.push(row);
+    byName.set(name, list);
+    if (kind && (Number(row.level) || 1) === 1 && !String(row.parent_sync_id || '').trim()) {
+      const key = `${name}\u0000${kind}`;
+      const roots = rootsByNameKind.get(key) || [];
+      roots.push(row);
+      rootsByNameKind.set(key, roots);
+    }
+  }
+  const children = new Map<string, any[]>();
+  for (const row of rows) {
+    if (Number(row.level) !== 2) continue;
+    let parent: any = null;
+    const psid = String(row.parent_sync_id || '').trim();
+    if (psid && psid !== String(row.sync_id)) {
+      const candidate = byId.get(psid);
+      if (candidate && (Number(candidate.level) || 1) === 1 && candidate.kind === row.kind) parent = candidate;
+    }
+    if (!parent) {
+      const pname = String(row.parent_name || '').trim();
+      const kind = String(row.kind || '').trim();
+      if (pname && kind) {
+        const matches = (rootsByNameKind.get(`${pname}\u0000${kind}`) || []).filter((r) => String(r.sync_id) !== String(row.sync_id));
+        if (matches.length === 1) parent = matches[0];
+      }
+    }
+    if (parent) {
+      const list = children.get(String(parent.sync_id)) || [];
+      list.push(row);
+      children.set(String(parent.sync_id), list);
+    }
+  }
+  return { rows, byId, byName, children };
+}
+
+function expandCategoryIds(
+  hierarchy: CategoryHierarchy,
+  requested: string[],
+  includeChildren: boolean,
+  directOnly: boolean,
+): { ids: Set<string>; pairs: Map<string, [string, string]> } {
+  const ids = new Set<string>(requested);
+  const pairs = new Map<string, [string, string]>();
+  const addPair = (cat: any) => {
+    if (cat?.name && cat?.kind) pairs.set(String(cat.sync_id), [String(cat.name), String(cat.kind)]);
+  };
+  const expand = includeChildren !== false && directOnly !== true;
+  for (const sid of requested) {
+    const cat = hierarchy.byId.get(sid);
+    if (!cat) continue;
+    addPair(cat);
+    if (expand) {
+      for (const child of hierarchy.children.get(sid) || []) {
+        ids.add(String(child.sync_id));
+        addPair(child);
+      }
+    }
+  }
+  return { ids, pairs };
+}
+
+function categoryFilterSql(
+  ids: Set<string>,
+  pairs: Map<string, [string, string]>,
+  binds: unknown[],
+): string {
+  const clauses: string[] = [];
+  if (ids.size) {
+    const list = [...ids].sort();
+    clauses.push(`category_sync_id IN (${list.map(() => '?').join(',')})`);
+    binds.push(...list);
+  }
+  if (pairs.size) {
+    const pairClauses: string[] = [];
+    for (const [name, kind] of [...pairs.values()].sort((a, b) => (a[0] + a[1]).localeCompare(b[0] + b[1]))) {
+      pairClauses.push(`(category_name = ? AND COALESCE(category_kind, tx_type) = ?)`);
+      binds.push(name, kind);
+    }
+    clauses.push(`(category_sync_id IS NULL AND (${pairClauses.join(' OR ')}))`);
+  }
+  if (!clauses.length) return '0 = 1';
+  return `(${clauses.join(' OR ')})`;
+}
+
 /* --------------------------------- read tools -------------------------------- */
 
 const readTools: Tool[] = [
@@ -170,82 +346,216 @@ const readTools: Tool[] = [
   },
   {
     name: 'list_transactions',
-    description: 'List transactions in one ledger, newest first. Supports date range, type, category, account and free-text filters.',
+    description: 'Query transactions with rich filters: date range, type, category (with subcategory expansion), accounts, tags, amount range, excluded rows and cursor pagination.',
     inputSchema: obj({
       ledger_id: s('Ledger id from list_ledgers. Defaults to the active ledger.'),
       date_from: s('Inclusive start date, YYYY-MM-DD or ISO 8601.'),
       date_to: s('Inclusive end date, YYYY-MM-DD or ISO 8601.'),
       tx_type: s('expense, income or transfer.'),
-      category: s('Category name (partial match).'),
-      category_id: s('Category syncId; defaults to including its child categories.'),
-      include_children: b('When filtering by category_id, include child categories. Default true.'),
-      direct_only: b('When filtering by category_id, only transactions directly on that category.'),
-      account: s('Account name (partial match).'),
-      q: s('Free text across note, category, account, tags and amount.'),
-      limit: n('Maximum rows, 1-500. Default 100.'),
-      offset: n('Rows to skip. Default 0.'),
+      category: s('Exact category name; expands L2 subcategories by default when targeting an L1 parent.'),
+      category_id: s('Exact category sync_id; expands L2 subcategories by default when targeting an L1 parent.'),
+      category_ids: { type: 'array', items: { type: 'string' }, description: 'Match any of these category sync_ids; takes precedence over category_id.' },
+      include_children: b('Include L2 subcategories when filtering by an L1 parent category. Default true.'),
+      direct_only: b('Only transactions directly on the specified category (overrides include_children).'),
+      include_excluded: b('Include transactions excluded from statistics. Default true.'),
+      account: s('Exact account name (matches account/from_account/to_account).'),
+      account_id: s('Account sync_id (matches account/from_account/to_account).'),
+      tag_id: s('Tag sync_id.'),
+      min_amount: n('Minimum absolute amount.'),
+      max_amount: n('Maximum absolute amount.'),
+      q: s('Substring match across note, category, accounts, tags and tag names.'),
+      limit: n('Maximum rows, 1-200. Default 50.'),
+      cursor: s('Continuation cursor from next_cursor.'),
+      offset: n('Optional legacy row offset when no cursor is given.'),
+      time_zone: s('IANA time zone for date-only boundaries. Defaults to UTC.'),
     }),
     scope: 'read',
     async run(env, auth, args) {
       const ledger = await resolveLedger(env, auth.user.id, optStr(args, 'ledger_id'));
+      const timeZone = optStr(args, 'time_zone') || 'UTC';
+      try { new Intl.DateTimeFormat('en-US', { timeZone }).format(new Date()); }
+      catch { throw new ToolError('Invalid IANA time zone'); }
+
       const where = ['ledger_id = ?'];
       const binds: unknown[] = [ledger.id];
+      const includeExcluded = args.include_excluded !== false;
+      if (!includeExcluded) where.push('exclude_from_stats = 0');
+
+      if (args.tx_type !== undefined && args.tx_type !== null && args.tx_type !== '') {
+        const txType = String(args.tx_type);
+        if (!['income', 'expense', 'transfer'].includes(txType)) throw new ToolError('Invalid tx_type');
+        where.push('tx_type = ?');
+        binds.push(txType);
+      }
       if (args.date_from) {
         where.push('happened_at >= ?');
-        binds.push(String(args.date_from));
+        binds.push(mcpDateBoundary(String(args.date_from), timeZone, false));
       }
       if (args.date_to) {
-        where.push('happened_at <= ?');
-        binds.push(isoDayEnd(String(args.date_to)));
+        where.push('happened_at < ?');
+        binds.push(mcpDateBoundary(String(args.date_to), timeZone, true));
       }
-      if (args.tx_type) {
-        where.push('tx_type = ?');
-        binds.push(String(args.tx_type));
-      }
-      if (args.category) {
-        where.push('category_name LIKE ?');
-        binds.push(`%${args.category}%`);
-      }
-      if (args.category_id) {
-        const catId = String(args.category_id);
-        const cats = await all<any>(
-          env.DB,
-          `SELECT sync_id,name,kind,parent_sync_id FROM user_categories WHERE user_id = ?`,
-          ledger.user_id,
-        );
-        const ids = new Set<string>([catId]);
-        if (args.include_children !== false && args.direct_only !== true) {
-          for (const c of cats) if (c.parent_sync_id === catId) ids.add(c.sync_id);
+
+      const categoryId = optStr(args, 'category_id');
+      const categoryIdsRaw = Array.isArray(args.category_ids) ? args.category_ids.map((v: any) => String(v)) : [];
+      if (categoryIdsRaw.length > 100) throw new ToolError('category_ids accepts at most 100 items');
+      const requestedCategoryIds = categoryIdsRaw.length ? categoryIdsRaw : (categoryId ? [categoryId] : []);
+      const categoryName = optStr(args, 'category');
+      if (requestedCategoryIds.length || categoryName) {
+        const hierarchy = await loadCategoryHierarchy(env, ledger.user_id);
+        if (requestedCategoryIds.length) {
+          const expanded = expandCategoryIds(
+            hierarchy, requestedCategoryIds,
+            args.include_children !== false, args.direct_only === true,
+          );
+          where.push(categoryFilterSql(expanded.ids, expanded.pairs, binds));
         }
-        const target = cats.find((c) => c.sync_id === catId);
-        const list = [...ids];
-        const clauses = [`category_sync_id IN (${list.map(() => '?').join(',')})`];
-        binds.push(...list);
-        if (target?.name) {
-          clauses.push('(category_sync_id IS NULL AND category_name = ?)');
-          binds.push(target.name);
+        if (categoryName) {
+          const txType = optStr(args, 'tx_type');
+          const matched = (hierarchy.byName.get(categoryName) || [])
+            .filter((c) => !txType || String(c.kind) === txType);
+          if (matched.length) {
+            const expanded = expandCategoryIds(
+              hierarchy, matched.map((c) => String(c.sync_id)),
+              args.include_children !== false, args.direct_only === true,
+            );
+            where.push(categoryFilterSql(expanded.ids, expanded.pairs, binds));
+          } else {
+            where.push('category_name = ?');
+            binds.push(categoryName);
+          }
+        }
+      }
+
+      const accountId = optStr(args, 'account_id');
+      if (accountId) {
+        where.push('(account_sync_id = ? OR from_account_sync_id = ? OR to_account_sync_id = ?)');
+        binds.push(accountId, accountId, accountId);
+      }
+      const accountName = optStr(args, 'account');
+      if (accountName) {
+        where.push('(account_name = ? OR from_account_name = ? OR to_account_name = ?)');
+        binds.push(accountName, accountName, accountName);
+      }
+      const tagId = optStr(args, 'tag_id');
+      if (tagId) {
+        where.push(`tag_sync_ids_json LIKE ? ESCAPE '\\'`);
+        binds.push(`%"${likeEscape(tagId)}"%`);
+      }
+      if (args.min_amount !== undefined && args.min_amount !== null && args.min_amount !== '') {
+        const min = Number(args.min_amount);
+        if (!Number.isFinite(min)) throw new ToolError('min_amount must be a number');
+        where.push('ABS(amount) >= ?');
+        binds.push(min);
+      }
+      if (args.max_amount !== undefined && args.max_amount !== null && args.max_amount !== '') {
+        const max = Number(args.max_amount);
+        if (!Number.isFinite(max)) throw new ToolError('max_amount must be a number');
+        where.push('ABS(amount) <= ?');
+        binds.push(max);
+      }
+      const q = optStr(args, 'q');
+      if (q) {
+        const pattern = `%${likeEscape(q)}%`;
+        const clauses = [
+          `note LIKE ? ESCAPE '\\'`, `category_name LIKE ? ESCAPE '\\'`, `account_name LIKE ? ESCAPE '\\'`,
+          `from_account_name LIKE ? ESCAPE '\\'`, `to_account_name LIKE ? ESCAPE '\\'`, `tags_csv LIKE ? ESCAPE '\\'`,
+        ];
+        binds.push(pattern, pattern, pattern, pattern, pattern, pattern);
+        const tagRows = await all<any>(
+          env.DB,
+          `SELECT sync_id FROM user_tags WHERE user_id = ? AND name LIKE ? ESCAPE '\\'`,
+          ledger.user_id, pattern,
+        );
+        for (const tag of tagRows) {
+          clauses.push(`tag_sync_ids_json LIKE ? ESCAPE '\\'`);
+          binds.push(`%"${likeEscape(String(tag.sync_id))}"%`);
         }
         where.push(`(${clauses.join(' OR ')})`);
       }
-      if (args.account) {
-        where.push('(account_name LIKE ? OR from_account_name LIKE ? OR to_account_name LIKE ?)');
-        binds.push(`%${args.account}%`, `%${args.account}%`, `%${args.account}%`);
+
+      const limit = Math.max(1, Math.min(200, toInt(args.limit, 50)));
+      const filters = {
+        ledger_id: ledger.external_id, date_from: args.date_from ?? null, date_to: args.date_to ?? null,
+        category: categoryName, account: accountName, min_amount: args.min_amount ?? null,
+        max_amount: args.max_amount ?? null, q, tx_type: args.tx_type ?? null,
+        category_id: categoryId, category_ids: categoryIdsRaw.length ? categoryIdsRaw : null,
+        include_children: args.include_children !== false, direct_only: args.direct_only === true,
+        include_excluded: includeExcluded, account_id: accountId, tag_id: tagId, time_zone: timeZone,
+      };
+      const signature = await sha256Hex(stableJson(filters));
+      const currentRevision = await ledgerUserRevision(env, ledger.id, auth.user.id);
+      let continuation: Record<string, any> | null = null;
+      if (args.cursor) {
+        continuation = await decodeCursor(jwtSecret(env), String(args.cursor));
+        if (continuation.filter !== signature || Number(continuation.revision) !== currentRevision) {
+          throw new ToolError('CURSOR_INVALIDATED: filters, permissions or data changed; restart the query');
+        }
       }
-      if (args.q) {
-        where.push('(note LIKE ? OR category_name LIKE ? OR account_name LIKE ? OR tags_csv LIKE ? OR CAST(amount AS TEXT) LIKE ?)');
-        const like = `%${args.q}%`;
-        binds.push(like, like, like, like, like);
-      }
-      const limit = Math.max(1, Math.min(500, toInt(args.limit, 100)));
-      const offset = Math.max(0, toInt(args.offset, 0));
-      const rows = await all<any>(
+
+      const totalRow = await one<{ n: number }>(
         env.DB,
-        `SELECT * FROM read_tx WHERE ${where.join(' AND ')} ORDER BY happened_at DESC, tx_index DESC LIMIT ? OFFSET ?`,
+        `SELECT COUNT(*) AS n FROM read_tx WHERE ${where.join(' AND ')}`,
         ...binds,
-        limit,
-        offset,
       );
-      return { ledger_id: ledger.external_id, count: rows.length, transactions: rows.map((r) => mapTx(r, { ledger_id: ledger.external_id })) };
+      const total = Number(totalRow?.n || 0);
+
+      const pageWhere = [...where];
+      const pageBinds = [...binds];
+      if (continuation) {
+        const stamp = String(continuation.time ?? '');
+        pageWhere.push('(happened_at < ? OR (happened_at = ? AND sync_id < ?))');
+        pageBinds.push(stamp, stamp, String(continuation.id ?? ''));
+      }
+      let rows: any[];
+      if (continuation) {
+        rows = await all<any>(
+          env.DB,
+          `SELECT * FROM read_tx WHERE ${pageWhere.join(' AND ')}
+           ORDER BY happened_at DESC, sync_id DESC LIMIT ?`,
+          ...pageBinds, limit + 1,
+        );
+      } else {
+        const offset = Math.max(0, toInt(args.offset, 0));
+        rows = await all<any>(
+          env.DB,
+          `SELECT * FROM read_tx WHERE ${pageWhere.join(' AND ')}
+           ORDER BY happened_at DESC, sync_id DESC LIMIT ? OFFSET ?`,
+          ...pageBinds, limit + 1, offset,
+        );
+      }
+      const hasMore = rows.length > limit;
+      const page = rows.slice(0, limit);
+      const revisionAfter = await ledgerUserRevision(env, ledger.id, auth.user.id);
+      if (revisionAfter !== currentRevision) {
+        throw new ToolError('CURSOR_INVALIDATED: data changed during query; restart');
+      }
+      const nextCursor = hasMore && page.length
+        ? await encodeCursor(jwtSecret(env), {
+            filter: signature,
+            revision: currentRevision,
+            time: String(page[page.length - 1].happened_at),
+            id: String(page[page.length - 1].sync_id),
+          })
+        : null;
+      const items = page.map((r) => mapTx(r, {
+        ledger_id: ledger.external_id,
+        currency_code: r.currency_code || ledger.currency,
+        sync_id: r.sync_id,
+        revision: r.source_change_id,
+      }));
+      return {
+        ledger: ledger.name,
+        ledger_id: ledger.external_id,
+        currency: ledger.currency,
+        revision: currentRevision,
+        total,
+        has_more: hasMore,
+        next_cursor: nextCursor,
+        items,
+        count: items.length,
+        transactions: items,
+      };
     },
   },
   {
@@ -261,23 +571,52 @@ const readTools: Tool[] = [
   },
   {
     name: 'list_categories',
-    description: 'List expense/income/transfer categories, including parents and children.',
-    inputSchema: obj({ ledger_id: s('Optional ledger id; categories belong to the ledger owner.') }),
+    description: 'List expense/income/transfer categories, including parents and children. Optionally filter by kind.',
+    inputSchema: obj({
+      ledger_id: s('Optional ledger id; categories belong to the ledger owner.'),
+      kind: { type: 'string', enum: ['expense', 'income', 'transfer'], description: 'Optional category kind filter.' },
+    }),
     scope: 'read',
     async run(env, auth, args) {
       const ledger = await resolveLedger(env, auth.user.id, optStr(args, 'ledger_id'));
-      const rows = await all<any>(env.DB, `SELECT * FROM user_categories WHERE user_id = ? ORDER BY sort_order ASC, name ASC`, ledger.user_id);
+      const where = ['user_id = ?'];
+      const binds: unknown[] = [ledger.user_id];
+      const kind = optStr(args, 'kind');
+      if (kind) {
+        if (!['expense', 'income', 'transfer'].includes(kind)) throw new ToolError('kind must be expense, income or transfer');
+        where.push('kind = ?');
+        binds.push(kind);
+      }
+      const rows = await all<any>(
+        env.DB,
+        `SELECT * FROM user_categories WHERE ${where.join(' AND ')} ORDER BY sort_order ASC, name ASC`,
+        ...binds,
+      );
       return rows.map((r) => mapCategory(r, { ledger_id: ledger.external_id }));
     },
   },
   {
     name: 'list_accounts',
-    description: 'List payment accounts, wallets, cards and their balances metadata.',
-    inputSchema: obj({ ledger_id: s('Optional ledger id; accounts belong to the ledger owner.') }),
+    description: 'List payment accounts, wallets, cards and their balances metadata. Optionally filter by account_type (bank_card, credit_card, cash, ...).',
+    inputSchema: obj({
+      ledger_id: s('Optional ledger id; accounts belong to the ledger owner.'),
+      account_type: s('Optional account type filter, e.g. bank_card, credit_card, cash.'),
+    }),
     scope: 'read',
     async run(env, auth, args) {
       const ledger = await resolveLedger(env, auth.user.id, optStr(args, 'ledger_id'));
-      const rows = await all<any>(env.DB, `SELECT * FROM user_accounts WHERE user_id = ? ORDER BY name`, ledger.user_id);
+      const where = ['user_id = ?'];
+      const binds: unknown[] = [ledger.user_id];
+      const accountType = optStr(args, 'account_type');
+      if (accountType) {
+        where.push('account_type = ?');
+        binds.push(accountType);
+      }
+      const rows = await all<any>(
+        env.DB,
+        `SELECT * FROM user_accounts WHERE ${where.join(' AND ')} ORDER BY name`,
+        ...binds,
+      );
       return rows.map((r) => mapAccount(r, { ledger_id: ledger.external_id }));
     },
   },
@@ -370,6 +709,7 @@ const readTools: Tool[] = [
       scope: { type: 'string', enum: ['month', 'year', 'all'], description: 'Period granularity. Default month.' },
       period: s('YYYY-MM for month scope or YYYY for year scope. Defaults to now.'),
       limit: n('Number of top categories, 1-20. Default 5.'),
+      tz_offset_minutes: n('Local time zone offset in minutes (positive = east, -720..840). Default 0 (UTC).'),
     }),
     scope: 'read',
     async run(env, auth, args) {
@@ -378,18 +718,24 @@ const readTools: Tool[] = [
         : await listAccessibleLedgers(env, auth.user.id);
       if (!ledgers.length) return { summary: { income: 0, expense: 0, balance: 0, transaction_count: 0 }, categories: [], period: null };
       const scope = ['month', 'year', 'all'].includes(String(args.scope)) ? String(args.scope) : 'month';
+      const tzOffsetMinutes = args.tz_offset_minutes === undefined || args.tz_offset_minutes === null
+        ? 0 : Number(args.tz_offset_minutes);
+      if (!Number.isInteger(tzOffsetMinutes) || tzOffsetMinutes < -720 || tzOffsetMinutes > 840) {
+        throw new ToolError('Invalid timezone offset');
+      }
+      const tzDelta = tzOffsetMinutes * 60_000;
       let start: string | null = null;
       let end: string | null = null;
       const now = new Date();
       if (scope === 'month') {
         const period = /^\d{4}-\d{2}$/.test(String(args.period || '')) ? String(args.period) : now.toISOString().slice(0, 7);
         const [year, month] = period.split('-').map(Number);
-        start = new Date(Date.UTC(year, month - 1, 1)).toISOString();
-        end = new Date(Date.UTC(year, month, 1)).toISOString();
+        start = new Date(Date.UTC(year, month - 1, 1) - tzDelta).toISOString();
+        end = new Date(Date.UTC(year, month, 1) - tzDelta).toISOString();
       } else if (scope === 'year') {
         const year = /^\d{4}$/.test(String(args.period || '')) ? Number(args.period) : now.getUTCFullYear();
-        start = new Date(Date.UTC(year, 0, 1)).toISOString();
-        end = new Date(Date.UTC(year + 1, 0, 1)).toISOString();
+        start = new Date(Date.UTC(year, 0, 1) - tzDelta).toISOString();
+        end = new Date(Date.UTC(year + 1, 0, 1) - tzDelta).toISOString();
       }
       const ids = ledgers.map((l) => l.id);
       const ph = ids.map(() => '?').join(',');

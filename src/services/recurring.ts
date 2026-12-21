@@ -123,7 +123,7 @@ function hasExplicitZone(value: string): boolean {
  * through the IANA zone (must be unique); explicit offset/Z is an instant.
  * With `end=true`, a date-only value means the start of the following day.
  */
-function parseBoundary(value: string, tz: string, end = false): number {
+export function parseDateBoundary(value: string, tz: string, end = false): number {
   const v = String(value || '').trim();
   if (hasExplicitZone(v)) {
     const ms = Date.parse(v.replace(' ', 'T'));
@@ -216,7 +216,7 @@ function occurrence(data: RuleData, index: number): number | null {
 
 function endBoundary(data: RuleData): number | null {
   if (!data.rule.ends_at) return null;
-  return parseBoundary(data.rule.ends_at, data.rule.time_zone, true);
+  return parseDateBoundary(data.rule.ends_at, data.rule.time_zone, true);
 }
 
 function nextOccurrence(data: RuleData, index: number, earliestMs?: number): { index: number; due: number | null } {
@@ -746,8 +746,8 @@ export async function changeRecurringRule(env: Env, userId: string, externalId: 
   if (action === 'create' || action === 'update') {
     if (!config) throw new HttpError(422, 'data is required');
     const tz = config.time_zone;
-    const anchorMs = parseBoundary(config.starts_at, tz, false);
-    if (config.ends_at && parseBoundary(config.ends_at, tz, true) <= anchorMs) {
+    const anchorMs = parseDateBoundary(config.starts_at, tz, false);
+    if (config.ends_at && parseDateBoundary(config.ends_at, tz, true) <= anchorMs) {
       throw new HttpError(422, 'End must follow start');
     }
     const transaction: Record<string, any> = { ...config.transaction };
@@ -776,7 +776,7 @@ export async function changeRecurringRule(env: Env, userId: string, externalId: 
       earliest = startOfLocalDay(earliest, tz);
     }
     if (consumedThrough) {
-      const boundary = parseBoundary(consumedThrough, tz, true);
+      const boundary = parseDateBoundary(consumedThrough, tz, true);
       earliest = earliest === undefined ? Math.max(anchorMs, boundary) : Math.max(earliest, anchorMs, boundary);
     }
 
@@ -797,7 +797,7 @@ export async function changeRecurringRule(env: Env, userId: string, externalId: 
       }
       if (localDay) payload.last_local_generated_date = localDay;
       let last: number | null = null;
-      if (localDay) last = parseBoundary(localDay, tz, false);
+      if (localDay) last = parseDateBoundary(localDay, tz, false);
       if (payload.last_due_at) {
         const cloudPosting = Date.parse(payload.last_due_at);
         if (Number.isFinite(cloudPosting)) last = last === null ? cloudPosting : Math.max(last, cloudPosting);

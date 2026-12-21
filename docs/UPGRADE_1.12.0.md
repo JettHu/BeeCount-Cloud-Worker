@@ -33,6 +33,7 @@ Worker 已升级到 **1.12.0-worker.0**，并补上了上一版标注为“未�
 | 设备同步失败通知 | push + pull 连续失败 ≥3 次计数；`GET /devices/:id/sync-health` 返回详情 |
 | 逐项同步回执 | `return_results`、`operation_id` 持久化、`restore_after_change_id`；LWW 冲突返回 `winner` |
 | MCP 1.12 参数 | `list_transactions` 增加 `category_id` / `include_children` / `direct_only`；账户返回 `billing_day_rule` |
+| MCP 筛选参数补齐 | `list_transactions` 支持 `min_amount`/`max_amount`/`category_ids`/`include_excluded`/`account_id`/`tag_id`/`time_zone`/`cursor`，并兼容旧返回字段（同时返回 `items`/`total`/`has_more`/`next_cursor` 与 `transactions`/`count`）；分类/账户改为官方精确匹配语义；`list_categories` 支持 `kind`，`list_accounts` 支持 `account_type`，`get_analytics_summary` 支持 `tz_offset_minutes` |
 | 云端周期规则 | `mcp_state_records` + `recurring_executions`；`GET/POST /api/v1/ledgers/:id/recurring-rules`；每 5 分钟 Cron 生成到期交易；支持周期标签、暂停/恢复/删除、Web 预览；完整 `dst_policy=skip/first/second`；执行中 `executing` 状态 + 版本守卫 + 5 分钟过期恢复 |
 | App 4.2 周期规则接管 | `migrate` / `local_transactions` / `reviewed_mapping` / `consumed_through` / `last_generated_date` / `distinct` / `automatic`；`recurring_handoff` 持久回执与 `mcp_source_references` 历史映射；`HISTORY_CONFLICT` / `SIMILAR_RULE` / `REVISION_CONFLICT` / `OCCURRENCE_PENDING`；`/version` 声明 `recurring_rules_v1` |
 | 旧客户端同步保护 | 有 Cloud 周期规则或交接回执的账本：旧协议上传流水/快照返回 426；`X-BeeCount-Recurring: cloud-v1` 下未核对的 `localRecurringOrigin` 流水返回 409；已删除的周期流水返回 `HISTORY_CONFLICT`，过期 `restoredSnapshot` 返回 `restore_deleted_transaction` |
@@ -64,7 +65,7 @@ Worker 已升级到 **1.12.0-worker.0**，并补上了上一版标注为“未�
 | 附件 GC（0027） | 不需要/未实现 | 附件按 user+sha256 共享，Worker 没有自动删附件流程，不存在官方“分批上传暂缺附件被 GC”的问题 |
 | WS relay（0026） | 不需要 | 每用户一个 Durable Object |
 | PostgreSQL 空库迁移修复 | 不适用 | D1/SQLite |
-| MCP 其余参数 | 部分 | 已对齐 1.12 的一级分类筛选（`category_id`/`include_children`/`direct_only`）与账户 `billing_day_rule`；更早版本的 MCP 部分筛选参数仍未全部补齐 |
+| MCP 筛选参数 | 已实现 | `list_transactions` 已补齐 `min_amount`/`max_amount`/`category_ids`/`include_excluded`/`account_id`/`tag_id`/`time_zone`/`cursor` 与一级分类展开/精确名称匹配；`list_categories` 支持 `kind`，`list_accounts` 支持 `account_type`，`get_analytics_summary` 支持 `tz_offset_minutes`；MCP 写工具/附件上传范围保持现状 |
 | 旧 App 版本提示 | 已实现 | 最低 4.0.0、推荐 4.2.0；4.1.1 仍允许同步 |
 
 ## 4. 数据安全
@@ -85,7 +86,7 @@ npx wrangler d1 export beecount-cloud --remote \
 
 ## 5. 部署步骤
 
-本轮（第二轮补齐）新增迁移 `0008_recurring_handoff.sql`（`mcp_source_references`）与 `0009_backup_schedules.sql`（`backup_schedules`、`backup_runs`），均只新增表；部署前后业务行数一致，账号与业务数据不受迁移影响。
+本轮（第二轮补齐）新增迁移 `0008_recurring_handoff.sql`（`mcp_source_references`）与 `0009_backup_schedules.sql`（`backup_schedules`、`backup_runs`），均只新增表；部署前后业务行数一致，账号与业务数据不受迁移影响。MCP 筛选参数补齐无新增迁移。
 
 
 ```bash
