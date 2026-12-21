@@ -236,7 +236,7 @@ async function applyLedgerMeta(env: Env, ledger: LedgerRow, ch: ChangeInput): Pr
   );
 }
 
-function txFromRow(row: any, sid: string): Record<string, any> {
+export function txFromRow(row: any, sid: string): Record<string, any> {
   if (!row) return {};
   return {
     syncId: row.sync_id,

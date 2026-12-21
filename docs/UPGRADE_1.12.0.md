@@ -15,7 +15,7 @@ Worker 已升级到 **1.12.0-worker.0**，并补上了上一版标注为“未�
 - 设备同步失败 push/pull 双向计数、设备同步健康接口、逐项回执的 LWW conflict winner
 - MCP `list_transactions` 增加 `category_id` / `include_children` / `direct_only`
 
-仍有一些官方 Python 调度器/备份子系统相关的细节没有逐字对齐，见第 3 节。
+第二轮继续补齐后，App 4.2 周期规则迁移交接、完整 DST 策略、执行状态机、`changed_fields` 完整事件与回执 winner、旧客户端同步保护均已实现（见第 2 节）；仅备份计划/异常通知等依赖真实备份子系统的部分仍未实现，见第 3 节。
 
 ## 2. 已实现
 
@@ -33,7 +33,10 @@ Worker 已升级到 **1.12.0-worker.0**，并补上了上一版标注为“未�
 | 设备同步失败通知 | push + pull 连续失败 ≥3 次计数；`GET /devices/:id/sync-health` 返回详情 |
 | 逐项同步回执 | `return_results`、`operation_id` 持久化、`restore_after_change_id`；LWW 冲突返回 `winner` |
 | MCP 1.12 参数 | `list_transactions` 增加 `category_id` / `include_children` / `direct_only`；账户返回 `billing_day_rule` |
-| 云端周期规则（基础） | `mcp_state_records` + `recurring_executions`；`GET/POST /api/v1/ledgers/:id/recurring-rules`；每 5 分钟 Cron 生成到期交易；支持周期标签、暂停/恢复/删除、Web 预览 |
+| 云端周期规则 | `mcp_state_records` + `recurring_executions`；`GET/POST /api/v1/ledgers/:id/recurring-rules`；每 5 分钟 Cron 生成到期交易；支持周期标签、暂停/恢复/删除、Web 预览；完整 `dst_policy=skip/first/second`；执行中 `executing` 状态 + 版本守卫 + 5 分钟过期恢复 |
+| App 4.2 周期规则接管 | `migrate` / `local_transactions` / `reviewed_mapping` / `consumed_through` / `last_generated_date` / `distinct` / `automatic`；`recurring_handoff` 持久回执与 `mcp_source_references` 历史映射；`HISTORY_CONFLICT` / `SIMILAR_RULE` / `REVISION_CONFLICT` / `OCCURRENCE_PENDING`；`/version` 声明 `recurring_rules_v1` |
+| 旧客户端同步保护 | 有 Cloud 周期规则或交接回执的账本：旧协议上传流水/快照返回 426；`X-BeeCount-Recurring: cloud-v1` 下未核对的 `localRecurringOrigin` 流水返回 409；已删除的周期流水返回 `HISTORY_CONFLICT`，过期 `restoredSnapshot` 返回 `restore_deleted_transaction` |
+| `changed_fields` 完整同步事件 | 部分字段更新与现有行 materialize 合并后写入完整事件；`return_results` 返回 materialized `winner`（含 LWW 冲突） |
 | Web 静态路径安全 | Workers ASSETS 托管，不读本地文件系统，不受官方 Python 路径穿越问题影响 |
 | Cron | 由于当前 Cloudflare 账号免费档已有其他 4 条 cron，只保留一条 `*/5 * * * *`；每日清理合并到 UTC 19:00（北京时间 03:00）的首个 tick |
 
@@ -41,6 +44,7 @@ Worker 已升级到 **1.12.0-worker.0**，并补上了上一版标注为“未�
 
 - `0006_account_billing_day_rule.sql`：`ALTER TABLE user_accounts ADD COLUMN billing_day_rule TEXT`
 - `0007_recurring_rules.sql`：`mcp_state_records`、`recurring_executions`
+- `0008_recurring_handoff.sql`：`mcp_source_references`（只新增表与索引，不改旧表）
 
 均为新增/加列，不改旧数据。
 
@@ -48,15 +52,16 @@ Worker 已升级到 **1.12.0-worker.0**，并补上了上一版标注为“未�
 
 | 功能 | 状态 | 说明 |
 |---|---|---|
-| 周期规则 App 4.2 迁移交接 | 部分 | Web/新规则可用；官方 `migrate/local_transactions/consumed_through/reviewed_mapping` 的本地规则接管与逐笔核对未实现，App 4.2 的“把本地周期规则交给 Cloud”不保证可用；`/version` 的 capabilities 仍只声明 `transaction_move_v1`，未声明 `recurring_rules_v1` |
-| 周期规则 DST 策略 | 部分 | 本地时间到 UTC 做了 IANA 时区换算，DST 不存在的本地时间会跳过；官方 `dst_policy=skip/first/second` 的完整歧义选择未逐字实现 |
-| 周期规则并发/操作回执 | 部分 | 用 `recurring_executions` 唯一键 + 固定交易 syncId 防重；未复用官方 `MCPWriteOperation` 的完整操作状态机 |
-| 备份异常通知 | 未实现 | Worker 备份计划/运行记录仍是占位实现，没有真实调度数据可生成 `backup_schedule_issue` |
-| `changed_fields` 完整 winner | 部分 | LWW conflict 返回 `winner`；官方对部分字段编辑的完整 materialized winner 未完全对齐 |
+| 周期规则 App 4.2 迁移交接 | 已实现 | `migrate`、`local_transactions`、`reviewed_mapping`、`consumed_through`、`last_generated_date`、`distinct`、`automatic`；`recurring_handoff` 回执重放、`mcp_source_references` 历史映射、`SIMILAR_RULE`/`HISTORY_CONFLICT`；`/version` capabilities 增加 `recurring_rules_v1` |
+| 周期规则 DST 策略 | 已实现 | `dst_policy=skip/first/second`；DST 缺失时刻跳过，重复时刻按策略取第一个或第二个；歧义的 `starts_at` 按官方要求拒绝 |
+| 周期规则并发/操作回执 | 已实现（Worker 等价） | `executing` 状态 + 版本守卫 + 固定交易 syncId + `recurring_executions` 唯一键；5 分钟过期 claim 可恢复；执行中更新返回 `409 OCCURRENCE_PENDING`。未另建 `mcp_write_operations` 表 |
+| `changed_fields` 完整 winner | 已实现 | 部分字段更新与现有交易/账本 materialize 合并后写入完整事件；`return_results` 返回 materialized `winner` |
+| 旧客户端同步保护 | 已实现 | 受保护账本旧协议金融变更返回 426；未核对的本地周期流水返回 409；删除的周期流水不可由 `restoredSnapshot` 复活，且不丢弃同批其他变更 |
+| 备份异常通知 | 仍未实现 | Worker 没有官方 rclone 备份计划/运行子系统（管理端 `backup/schedules`、`backup/runs` 仍是占位），没有真实调度数据可生成 `backup_schedule_issue`；现有 `/admin/backups/*` R2 快照端点保留 |
 | 附件 GC（0027） | 不需要/未实现 | 附件按 user+sha256 共享，Worker 没有自动删附件流程，不存在官方“分批上传暂缺附件被 GC”的问题 |
 | WS relay（0026） | 不需要 | 每用户一个 Durable Object |
 | PostgreSQL 空库迁移修复 | 不适用 | D1/SQLite |
-| MCP 其余 1.12 参数 | 部分 | 只补了 `list_transactions` 的一级分类筛选与账户 `billing_day_rule`；官方 1.12 其他 MCP 字段未全部逐项对齐 |
+| MCP 其余参数 | 部分 | 已对齐 1.12 的一级分类筛选（`category_id`/`include_children`/`direct_only`）与账户 `billing_day_rule`；更早版本的 MCP 部分筛选参数仍未全部补齐 |
 | 旧 App 版本提示 | 已实现 | 最低 4.0.0、推荐 4.2.0；4.1.1 仍允许同步 |
 
 ## 4. 数据安全
@@ -66,16 +71,19 @@ Worker 已升级到 **1.12.0-worker.0**，并补上了上一版标注为“未�
 ```bash
 cd ~/dev/BeeCount-Cloud-Worker
 npx wrangler d1 export beecount-cloud --remote \
-  --output backups/d1-<日期>-before-1.12.sql
+  --output backups/d1-20261221-before-1.12.sql
 ```
 
-- 备份：`backups/d1-<日期>-before-1.12.sql`（未入库）
+- 备份：`backups/d1-20261221-before-1.12.sql`（约 2.6 MB，2460 条 INSERT，未入库）
 - 迁移前：users 1、user_profiles 1、ledgers 1、read_tx 248、sync_changes 1127、user_categories 63、attachments 135、devices 7
 - 迁移 `0006`/`0007` 只加列/新表，不删除、不重写账号或业务数据
 - 部署后：users 1、user_profiles 1、ledgers 1、read_tx 248、sync_changes 1127、user_categories 63、attachments 135；devices 由 7 变 8 是正常新设备登记
 - 账号表、refresh_tokens、user_profiles 未动，现有登录和账号信息保留
 
 ## 5. 部署步骤
+
+本轮（第二轮补齐）新增迁移 `0008_recurring_handoff.sql`（只创建 `mcp_source_references` 表与索引，不改旧表）；部署后 `/api/v1/version` 的 capabilities 应包含 `transaction_move_v1` 与 `recurring_rules_v1`。
+
 
 ```bash
 cd ~/dev/BeeCount-Cloud-Worker
@@ -88,7 +96,7 @@ npx wrangler deploy
 > D1 API 走本机代理会 `fetch failed`；wrangler 命令加：
 > `HTTPS_PROXY= HTTP_PROXY= ALL_PROXY= npx wrangler ...`
 
-验证：
+验证（期望 `/api/v1/version` 的 capabilities 含 `transaction_move_v1` 与 `recurring_rules_v1`）：
 
 ```bash
 curl -s https://<worker>.<subdomain>.workers.dev/healthz

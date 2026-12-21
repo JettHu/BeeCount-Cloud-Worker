@@ -1,7 +1,7 @@
 import type { Env } from '../env';
 import type { AuthUser } from '../env';
 import { all, one, reserveChangeIds, run } from './db';
-import { applyLedgerChange, applyUserChange, type ChangeInput } from './projection';
+import { applyLedgerChange, applyUserChange, txFromRow, type ChangeInput } from './projection';
 import { broadcastToLedger, broadcastToUser } from './changes';
 import { HttpError, nowIso, parseJson, sqlBool, toFloat, toInt } from './util';
 import { createLedger, getLedgerByExternal, listAccessibleLedgers, type LedgerRow } from './ledger';
@@ -16,6 +16,9 @@ type Incoming = {
   payload: Record<string, any>;
   updated_at: string;
   scope?: string | null;
+  changed_fields?: string[] | null;
+  operation_id?: string | null;
+  restore_after_change_id?: number | null;
 };
 
 type Accepted = {
@@ -63,6 +66,170 @@ function envelopeLedgerId(ch: any): string {
   return '';
 }
 
+
+/* ------------------------- 1.12 materialized winner ------------------------- */
+
+async function materializeTransactionPayload(
+  env: Env,
+  ledger: LedgerRow,
+  sid: string,
+  latest: any,
+): Promise<Record<string, any>> {
+  const base = parseJson<Record<string, any>>(latest?.payload_json, {});
+  base.syncId = base.syncId || sid;
+  const row = await one<any>(env.DB, `SELECT * FROM read_tx WHERE ledger_id = ? AND sync_id = ?`, ledger.id, sid);
+  if (row) {
+    const current = txFromRow(row, sid) as Record<string, any>;
+    for (const [key, value] of Object.entries(current)) {
+      if (value !== undefined) base[key] = value;
+    }
+  }
+  return base;
+}
+
+async function materializeLedgerPayload(latest: any, ledger: LedgerRow): Promise<Record<string, any>> {
+  const base = parseJson<Record<string, any>>(latest?.payload_json, {});
+  return {
+    ...base,
+    ledgerName: ledger.name,
+    currency: ledger.currency,
+    monthStartDay: ledger.month_start_day,
+  };
+}
+
+/** Official `_winner`: return the materialized row even for a partial edit. */
+async function changeWinner(env: Env, latest: any, ledger: LedgerRow | null): Promise<Record<string, any>> {
+  let payload = parseJson<Record<string, any>>(latest.payload_json, {});
+  if (latest.action !== 'delete' && ledger) {
+    if (latest.entity_type === 'transaction') {
+      payload = await materializeTransactionPayload(env, ledger, String(latest.entity_sync_id), latest);
+    } else if (latest.entity_type === 'ledger') {
+      payload = await materializeLedgerPayload(latest, ledger);
+    }
+  }
+  return {
+    change_id: Number(latest.change_id),
+    ledger_id: latest.scope === 'user' ? '__user_global__' : (ledger?.external_id ?? latest.ledger_id ?? null),
+    entity_type: latest.entity_type,
+    entity_sync_id: latest.entity_sync_id,
+    action: latest.action,
+    payload,
+    updated_at: latest.updated_at,
+    updated_by_device_id: latest.updated_by_device_id ?? null,
+    scope: latest.scope || 'ledger',
+  };
+}
+
+/**
+ * Official `check_mobile_push` (App 4.2 recurring handoff). A ledger that has
+ * Cloud recurring rules / handoff receipts protects its transaction history
+ * from pre-4.2 clients and un-reviewed local recurring transactions.
+ */
+async function checkProtectedPush(
+  env: Env,
+  byExternal: Map<string, LedgerRow>,
+  changes: Incoming[],
+  protocol: string | null,
+): Promise<void> {
+  const financial: Incoming[] = [];
+  for (const ch of changes) {
+    if (!ch?.entity_type || !ch?.entity_sync_id) continue;
+    if (ch.action === 'delete') continue;
+    if (ch.entity_type !== 'transaction' && ch.entity_type !== 'ledger_snapshot') continue;
+    const ext = envelopeLedgerId(ch);
+    if (ext && byExternal.has(ext)) financial.push(ch);
+  }
+  if (!financial.length) return;
+  const ledgerIds = [...new Set(financial.map((ch) => byExternal.get(envelopeLedgerId(ch))!.id))];
+  const protectedRows = await all<any>(
+    env.DB,
+    `SELECT DISTINCT ledger_id FROM mcp_state_records
+     WHERE ledger_id IN (${ledgerIds.map(() => '?').join(',')})
+       AND (kind = 'recurring_handoff'
+            OR (kind = 'recurring_rule' AND json_extract(data_json, '$.creation_hash') IS NOT NULL))`,
+    ...ledgerIds,
+  );
+  const protectedIds = new Set(protectedRows.map((row) => String(row.ledger_id)));
+  if (!protectedIds.size) return;
+  if (protocol !== 'cloud-v1') {
+    throw new HttpError(426, 'Update BeeCount to sync a ledger with Cloud recurring rules');
+  }
+
+  // Collect local-origin transaction items that need admission checks.
+  const pending: { ledger: LedgerRow; sid: string; restoredSnapshot: boolean }[] = [];
+  for (const ch of financial) {
+    const ledger = byExternal.get(envelopeLedgerId(ch));
+    if (!ledger || !protectedIds.has(ledger.id)) continue;
+    const items: [string, Record<string, any>][] = [];
+    if (ch.entity_type === 'transaction') {
+      items.push([String(ch.entity_sync_id), ch.payload && typeof ch.payload === 'object' ? ch.payload : {}]);
+    } else {
+      let content: any;
+      try {
+        const raw = ch.payload?.content;
+        content = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      } catch {
+        throw new HttpError(422, 'Invalid ledger snapshot');
+      }
+      if (!content || !Array.isArray(content.items)) throw new HttpError(422, 'Invalid ledger snapshot');
+      for (const item of content.items) {
+        if (!item || !item.syncId) continue;
+        items.push([String(item.syncId), item]);
+      }
+    }
+    for (const [sid, item] of items) {
+      if (!item.localRecurringOrigin) continue;
+      pending.push({ ledger, sid, restoredSnapshot: item.restoredSnapshot === true });
+    }
+  }
+  if (!pending.length) return;
+
+  const byLedger = new Map<string, { ledger: LedgerRow; items: { sid: string; restoredSnapshot: boolean }[] }>();
+  for (const item of pending) {
+    const group = byLedger.get(item.ledger.id) || { ledger: item.ledger, items: [] };
+    group.items.push({ sid: item.sid, restoredSnapshot: item.restoredSnapshot });
+    byLedger.set(item.ledger.id, group);
+  }
+  for (const { ledger, items } of byLedger.values()) {
+    const sids = [...new Set(items.map((i) => i.sid))];
+    const known = new Set<string>();
+    const latestAction = new Map<string, string>();
+    const sourced = new Set<string>();
+    for (let i = 0; i < sids.length; i += 80) {
+      const page = sids.slice(i, i + 80);
+      const ph = page.map(() => '?').join(',');
+      const present = await all<any>(env.DB, `SELECT sync_id FROM read_tx WHERE ledger_id = ? AND sync_id IN (${ph})`, ledger.id, ...page);
+      for (const row of present) known.add(String(row.sync_id));
+      const changeRows = await all<any>(
+        env.DB,
+        `SELECT entity_sync_id, action, change_id FROM sync_changes
+         WHERE ledger_id = ? AND entity_type = 'transaction' AND entity_sync_id IN (${ph})
+         ORDER BY change_id`,
+        ledger.id, ...page,
+      );
+      for (const row of changeRows) latestAction.set(String(row.entity_sync_id), String(row.action));
+      const sourceRows = await all<any>(
+        env.DB,
+        `SELECT DISTINCT tx_sync_id FROM mcp_source_references
+         WHERE ledger_id = ? AND tx_sync_id IN (${ph}) AND source_system LIKE 'beecount.recurring.%'`,
+        ledger.id, ...page,
+      );
+      for (const row of sourceRows) sourced.add(String(row.tx_sync_id));
+    }
+    for (const item of items) {
+      if (known.has(item.sid)) continue;
+      const lastAction = latestAction.get(item.sid);
+      if (lastAction === 'delete') {
+        if (item.restoredSnapshot) continue; // push loop rejects the stale restore without discarding the batch
+        throw new HttpError(409, 'HISTORY_CONFLICT: this recurring transaction was deleted in Cloud');
+      }
+      if (!sourced.has(item.sid)) {
+        throw new HttpError(409, "Review this device's pending local recurring transactions before syncing");
+      }
+    }
+  }
+}
+
 /**
  * Batch applier for mobile `/sync/push`.
  *
@@ -80,6 +247,7 @@ export async function applyPush(
   env: Env,
   user: AuthUser,
   body: { device_id?: string; changes?: Incoming[]; return_results?: boolean },
+  protocol?: string | null,
 ): Promise<{
   accepted: number;
   rejected: number;
@@ -107,8 +275,14 @@ export async function applyPush(
   const returnResults = body.return_results === true;
   const results: any[] = changes.map(() => ({ status: 'rejected', change_id: null, reason: null }));
 
+  // 0. Reject incompatible pushes before any change is applied or any missing
+  // ledger is auto-created (App 4.2 recurring handoff guard).
+  const existingLedgers = await listAccessibleLedgers(env, user.id);
+  const existingByExternal = new Map(existingLedgers.map((l) => [l.external_id, l]));
+  await checkProtectedPush(env, existingByExternal, changes, protocol ?? null);
+
   // 1. Resolve ledgers once.
-  const ledgers = await listAccessibleLedgers(env, user.id);
+  const ledgers = existingLedgers;
   const byExternal = new Map(ledgers.map((l) => [l.external_id, l]));
   const missingCreates = new Map<string, LedgerRow>();
   for (const ch of changes) {
@@ -280,22 +454,39 @@ export async function applyPush(
       const existingAt = iso(latest.updated_at, now);
       const existingDevice = latest.updated_by_device_id || '';
       const cmp = Date.parse(existingAt) - Date.parse(incomingAt);
+      let deadEntityReason: string | null = null;
+      if (latest.action === 'delete' && action === 'upsert'
+          && ['transaction', 'category', 'tag', 'account', 'budget'].includes(ch.entity_type)) {
+        if (ch.entity_type === 'transaction' && (ch.payload as any)?.restoredSnapshot === true) {
+          deadEntityReason = 'restore_deleted_transaction';
+        } else if (ch.restore_after_change_id == null) {
+          deadEntityReason = 'entity_deleted';
+        }
+      }
+      if (deadEntityReason) {
+        rejected++;
+        conflictCount++;
+        results[ch.index] = {
+          status: 'conflict', change_id: Number(latest.change_id), reason: deadEntityReason,
+          winner: await changeWinner(env, latest, ch.ledger),
+        };
+        if (conflictSamples.length < 20) {
+          conflictSamples.push({
+            reason: deadEntityReason,
+            ledgerId: ch.ledger?.external_id ?? ch.ledger_id ?? null,
+            entityType: ch.entity_type,
+            entitySyncId: ch.entity_sync_id,
+            existingChangeId: latest.change_id,
+          });
+        }
+        continue;
+      }
       if (cmp > 0 || (cmp === 0 && existingDevice > deviceId)) {
         rejected++;
         conflictCount++;
         results[ch.index] = {
           status: 'conflict', change_id: Number(latest.change_id), reason: 'lww_rejected_older_change',
-          winner: {
-            change_id: Number(latest.change_id),
-            ledger_id: latest.scope === 'user' ? '__user_global__' : (ch.ledger?.external_id ?? ch.ledger_id ?? null),
-            entity_type: latest.entity_type,
-            entity_sync_id: latest.entity_sync_id,
-            action: latest.action,
-            payload: (() => { try { return JSON.parse(latest.payload_json || '{}'); } catch { return {}; } })(),
-            updated_at: latest.updated_at,
-            updated_by_device_id: latest.updated_by_device_id ?? null,
-            scope: latest.scope || 'ledger',
-          },
+          winner: await changeWinner(env, latest, ch.ledger),
         };
         if (conflictSamples.length < 20) {
           conflictSamples.push({
@@ -329,7 +520,34 @@ export async function applyPush(
         continue;
       }
     }
-    const payload = ch.payload && typeof ch.payload === 'object' ? { ...ch.payload } : {};
+    let payload = ch.payload && typeof ch.payload === 'object' ? { ...ch.payload } : {};
+    if (Array.isArray(ch.changed_fields) && latest && latest.action !== 'delete' && action !== 'delete'
+        && (ch.entity_type === 'transaction' || ch.entity_type === 'ledger') && ch.ledger) {
+      // New clients send the full row too, but older servers only need a
+      // complete event: materialize the existing row and apply the patch.
+      const patch: Record<string, any> = {};
+      for (const key of ch.changed_fields) {
+        if (typeof key === 'string' && key in payload) patch[key] = payload[key];
+      }
+      if (ch.entity_type === 'transaction') {
+        const base = await materializeTransactionPayload(env, ch.ledger, ch.entity_sync_id, latest);
+        payload = { ...base, ...patch };
+        if ('tagIds' in patch && !('tags' in patch)) {
+          const ids = Array.isArray(payload.tagIds) ? payload.tagIds.map(String) : [];
+          if (ids.length) {
+            const tagRows = await all<any>(env.DB, `SELECT sync_id,name FROM user_tags WHERE user_id=?`, ch.ledger.user_id);
+            const names = new Map(tagRows.map((r: any) => [String(r.sync_id), String(r.name)]));
+            payload.tags = ids.map((id) => names.get(id)).filter(Boolean).join(',');
+          } else {
+            payload.tags = null;
+          }
+        } else if ('tags' in patch && !('tagIds' in patch)) {
+          payload.tagIds = patch.tags == null || patch.tags === '' ? [] : (payload.tagIds ?? []);
+        }
+      } else {
+        payload = { ...(await materializeLedgerPayload(latest, ch.ledger)), ...patch };
+      }
+    }
     if (ch.entity_type === 'transaction') {
       if (!payload.updatedByUserId) payload.updatedByUserId = user.id;
       if (!payload.createdByUserId) payload.createdByUserId = user.id;
@@ -363,6 +581,19 @@ export async function applyPush(
   }));
   for (const a of accepted) {
     results[a.index] = { status: 'accepted', change_id: a.changeId, reason: null };
+    if (returnResults && Array.isArray((a.raw as any).changed_fields)) {
+      results[a.index].winner = {
+        change_id: a.changeId,
+        ledger_id: a.userGlobal ? '__user_global__' : (a.ledger?.external_id ?? (a.raw as any).ledger_id ?? null),
+        entity_type: a.raw.entity_type,
+        entity_sync_id: a.raw.entity_sync_id,
+        action: a.raw.action,
+        payload: a.payload,
+        updated_at: a.updatedAt,
+        updated_by_device_id: deviceId,
+        scope: a.userGlobal ? 'user' : 'ledger',
+      };
+    }
   }
   const insertStatements = accepted.filter((a) => !a.replay).map((a) =>
     env.DB.prepare(

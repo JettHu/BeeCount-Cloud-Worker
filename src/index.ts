@@ -32,7 +32,7 @@ api.get('/version', (c) => {
     version: policy.version,
     min_app_version: policy.minAppVersion,
     recommended_app_version: policy.recommendedAppVersion,
-    capabilities: ['transaction_move_v1'],
+    capabilities: ['transaction_move_v1', 'recurring_rules_v1'],
   });
 });
 api.get('/web-config', () => json({ project_partnerships_enabled: false }));
@@ -119,7 +119,7 @@ export default {
     const url = new URL(request.url);
     const cors = {
       'access-control-allow-origin': request.headers.get('origin') || '*',
-      'access-control-allow-headers': 'authorization, content-type, x-device-id, idempotency-key',
+      'access-control-allow-headers': 'authorization, content-type, x-device-id, idempotency-key, x-beecount-app-version, x-beecount-recurring',
       'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
       vary: 'origin',
     };

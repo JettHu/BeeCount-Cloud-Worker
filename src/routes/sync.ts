@@ -127,7 +127,7 @@ syncRoutes.post('/push', appWrite, async (c) => {
   const blocked = await checkSyncClientVersion(c, auth.user.id, deviceId);
   if (blocked) return blocked;
   try {
-    const result = await applyPush(c.env, auth.user, body as any);
+    const result = await applyPush(c.env, auth.user, body as any, c.req.header('x-beecount-recurring') || null);
     await logPush(c.env, auth.user.id, body, result, null);
     if (result.accepted > 0) await recordSyncRecovery(c.env.DB, deviceId, 'push');
     else if (result.rejected > 0) await recordSyncFailure(c.env.DB, deviceId, 'push', 'changes_rejected');
