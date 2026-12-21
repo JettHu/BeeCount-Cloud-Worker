@@ -73,6 +73,8 @@ function PersonalNotifications() {
       void refresh()
     }
   })
+  useSyncEvent('backup_status', () => { void refresh() })
+  useSyncEvent('backup_restore', () => { void refresh() })
 
   useEffect(() => {
     const fresh = items.filter((item) => item.unread && !announced.current.has(item.id))

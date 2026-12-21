@@ -153,6 +153,7 @@ syncRoutes.get('/pull', anyRead, async (c) => {
     if (blocked) return blocked;
   }
 
+  try {
   const ledgers = await listAccessibleLedgers(c.env, auth.user.id);
   const ledgerById = new Map(ledgers.map((l) => [l.id, l.external_id]));
   const ledgerIds = ledgers.map((l) => l.id);
@@ -239,7 +240,14 @@ syncRoutes.get('/pull', anyRead, async (c) => {
     }
   }
 
+  if (deviceId) await recordSyncRecovery(c.env.DB, deviceId, 'pull');
   return json({ changes, server_cursor: serverCursor, has_more: hasMore });
+  } catch (err: any) {
+    if (deviceId && (!err?.status || err.status >= 500)) {
+      await recordSyncFailure(c.env.DB, deviceId, 'pull', 'server_error');
+    }
+    throw err;
+  }
 });
 
 /* ----------------------------------- full ----------------------------------- */

@@ -15,6 +15,8 @@ import { adminRoutes } from './routes/admin';
 import { aiRoutes } from './routes/ai';
 import { mcpRoutes } from './routes/mcp';
 import { notificationRoutes } from './routes/notifications';
+import { recurringRoutes } from './routes/recurring';
+import { runDueRecurring } from './services/recurring';
 import type { Env } from './env';
 import { resolveVersionPolicy } from './version';
 
@@ -45,6 +47,7 @@ api.route('/admin', adminRoutes);
 api.route('/ai', aiRoutes);
 api.route('/mcp', mcpRoutes);
 api.route('/notifications', notificationRoutes);
+api.route('/', recurringRoutes);
 api.route('/', userRoutes);
 api.route('/', sharingRoutes);
 
@@ -136,6 +139,13 @@ export default {
   },
 
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(cleanup(env));
+    // One cron trigger per account is required on the Workers Free plan.
+    // Every 5 minutes drives recurring rules; the daily cleanup runs at the
+    // first tick after 03:00 Asia/Shanghai (19:00 UTC).
+    const now = new Date();
+    if (now.getUTCHours() === 19 && now.getUTCMinutes() < 5) {
+      ctx.waitUntil(cleanup(env));
+    }
+    ctx.waitUntil(runDueRecurring(env).catch((err) => console.error('recurring tick failed', err)));
   },
 } satisfies ExportedHandler<Env>;

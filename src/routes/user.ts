@@ -6,6 +6,7 @@ import { broadcastToUser } from '../lib/changes';
 import { HttpError, json, nowIso, parseJson, toInt, uuid } from '../lib/util';
 import { hashToken } from '../lib/db';
 import { verifyPassword } from '../lib/crypto';
+import { listSyncFailures } from '../services/sync-health';
 
 export const userRoutes = new Hono<AppContext>();
 
@@ -181,6 +182,22 @@ userRoutes.get('/profile/avatar/:userId', async (c) => {
 
 // MCP 调用历史尚未落库；返回分页形状而不是裸数组，前端按 { items, total }
 // 渲染，裸数组会让 `.items` 变成 undefined 并整页崩溃。
+userRoutes.get('/devices/:id/sync-health', readScope, async (c) => {
+  const auth = c.get('auth');
+  const device = await one<any>(
+    c.env.DB,
+    `SELECT id, name FROM devices WHERE id = ? AND user_id = ? AND revoked_at IS NULL`,
+    c.req.param('id'),
+    auth.user.id,
+  );
+  if (!device) throw new HttpError(404, 'Device not found');
+  return json({
+    device_id: device.id,
+    device_name: device.name,
+    failures: await listSyncFailures(c.env.DB, device.id),
+  });
+});
+
 userRoutes.get('/profile/mcp-calls', async () => json({ items: [], total: 0 }));
 
 /* ------------------------------------ pats ---------------------------------- */

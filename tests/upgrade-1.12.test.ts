@@ -1,5 +1,6 @@
-import { SELF } from 'cloudflare:test';
+import { SELF, env } from 'cloudflare:test';
 import { describe, expect, it } from 'vitest';
+import { runDueRecurring } from '../src/services/recurring';
 
 const BASE = 'https://example.com/api/v1';
 
@@ -91,4 +92,32 @@ describe('1.12.0 upgrade features', () => {
     expect(rank.direct_total).toBe(10);
     expect(rank.sub_categories[0].category_id).toBe(childId);
   });
+  it('creates a cloud recurring rule and generates a due transaction', async () => {
+    const data = {
+      name: 'Rent', transaction: { tx_type: 'expense', amount: 12, note: 'rent' },
+      frequency: 'monthly', interval: 1, starts_at: '2026-12-21', time_zone: 'Asia/Shanghai', enabled: true,
+    };
+    const clientId = crypto.randomUUID();
+    const preview = await call('/ledgers/b112/recurring-rules', {
+      method: 'POST', body: JSON.stringify({ action: 'create', client_id: clientId, data, confirm: false }),
+    }, token);
+    expect(preview.status).toBe(200);
+    expect(Array.isArray(preview.body.next_occurrences)).toBe(true);
+    const created = await call('/ledgers/b112/recurring-rules', {
+      method: 'POST', body: JSON.stringify({ action: 'create', client_id: clientId, data, confirm: true }),
+    }, token);
+    expect(created.status).toBe(200);
+    const list = await call('/ledgers/b112/recurring-rules', {}, token);
+    expect(list.status).toBe(200);
+    expect(list.body.can_create).toBe(true);
+    const rule = list.body.items.find((r: any) => r.data.rule.name === 'Rent');
+    expect(rule).toBeTruthy();
+    await env.DB.prepare(`UPDATE mcp_state_records SET next_due_at = ?, revision = revision + 1 WHERE id = ?`)
+      .bind('2026-12-20T00:00:00.000Z', rule.id).run();
+    const tick = await runDueRecurring(env as any);
+    expect(tick.processed).toBeGreaterThanOrEqual(1);
+    const txs = await call('/read/ledgers/b112/transactions?limit=50', {}, token);
+    expect(txs.body.some((t: any) => t.note === 'rent' && Number(t.amount) === 12)).toBe(true);
+  });
+
 });

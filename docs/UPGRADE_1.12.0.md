@@ -7,54 +7,57 @@
 
 ## 1. 结论
 
-Worker 已升级到 **1.12.0-worker.0**。这次官方 1.12.0 的核心变化是：
+Worker 已升级到 **1.12.0-worker.0**，并补上了上一版标注为“未实现”的大部分可移植内容：
 
-- 一级分类直接记账 / 一级分类汇总与直属筛选
-- 信用卡本期账单与账单日归属偏好
-- 分类排序偏好跨设备同步
-- Web 交易时间到秒
-- 账户余额/金额舍入修复
-- Web 静态资源路径穿越修复
-- `/version` 推荐 App 4.2.0
+- 官方 1.12 **Web 控制台源码已整体对齐**（信用卡本期账单、交易时间到秒、分类排序/一级分类展示、周期账单页）
+- 新增 **基础版云端周期规则**：Web/API 创建、预览、改期、暂停/恢复/删除，每 5 分钟 Cron 生成到期交易并同步到 App
+- 账户 `billing_day_rule` 字段、`recording_category_sort`、一级分类汇总/筛选、金额尾差修复
+- 设备同步失败 push/pull 双向计数、设备同步健康接口、逐项回执的 LWW conflict winner
+- MCP `list_transactions` 增加 `category_id` / `include_children` / `direct_only`
 
-Worker 侧已实现 **数据/API 层** 的主要能力；Web 控制台只更新了版本号，官方 1.12 的大块前端页面（信用卡账单、交易时间到秒、分类排序 UI）未整体移植，见第 3 节。
+仍有一些官方 Python 调度器/备份子系统相关的细节没有逐字对齐，见第 3 节。
 
 ## 2. 已实现
 
 | 功能 | 实现 |
 |---|---|
-| `/version` 版本策略 | 返回 `version=1.12.0-worker.0`、`min_app_version=4.0.0`、`recommended_app_version=4.2.0`；最低/推荐版本按官方 1.12 写死，不再受 env 影响 |
-| 信用卡账单日归属字段 | `user_accounts.billing_day_rule`（迁移 `0006`）；账户创建/修改/读取、手机同步、整本快照都支持 `next_cycle` / `current_cycle` / null |
-| 分类排序偏好 | `PATCH /profile/me` 支持顶层 `recording_category_sort`（`custom`/`count`/`recent`）；旧客户端发 `appearance` 快照时保留已有排序键 |
-| 一级分类直接记账 | 现有写接口本来就允许一级分类；补了读取侧父子分类解析 |
-| 一级分类汇总 | `/read/workspace/analytics` 的 `category_ranks` 增加 `category_id`、`direct_total`、`direct_tx_count`、`sub_categories`，按一级分类汇总、二级单列 |
-| 一级分类筛选 | `/read/workspace/transactions`（含 CSV）支持 `include_children`（默认 true）和 `direct_only`；按一级分类查默认带子分类 |
-| 金额舍入 | 账本汇总、工作台账户余额、分析汇总按两位小数 half-up 舍入，消除 `368.03000000000003` 这类尾差和 `-0.0` |
-| Web 静态路径安全 | Worker 静态资源由 Cloudflare ASSETS 托管，不读本地文件系统，不受官方 Python 路径穿越问题影响 |
-| 版本号 | Worker / package / Web 构建版本统一到 1.12.0（Worker 后缀 `1.12.0-worker.0`） |
+| `/version` 版本策略 | `version=1.12.0-worker.0`、`min_app_version=4.0.0`、`recommended_app_version=4.2.0`；min/recommended 按官方 1.12 写死，不读 env |
+| 信用卡账单日归属 | `user_accounts.billing_day_rule`（迁移 `0006`）；账户写/读/同步/快照均支持 `next_cycle`/`current_cycle`/null |
+| Web 1.12 | 官方 1.12 `frontend/` 源码已对齐；保留本项目的错误边界、AppShell、PAT 页等自定义修复 |
+| 信用卡本期账单 Web | 使用已实现的账户余额、`billing_day_rule`、工作区交易筛选；`creditCardStatement` 计算在前端完成 |
+| Web 交易时间到秒 | 1.12 前端已带 `useShowTransactionTime` / `transactionTime`；后端存完整 ISO 时间 |
+| 分类排序偏好 | `PATCH /profile/me` 支持 `recording_category_sort`；旧客户端 appearance 快照不覆盖已有排序键；Web 1.12 分类 UI 已可用 |
+| 一级分类直接记账 / 汇总 | 写接口允许一级分类；`/read/workspace/analytics` 返回 `category_id`、`direct_total`、`direct_tx_count`、`sub_categories` |
+| 一级分类筛选 | `/read/workspace/transactions`（含 CSV）支持 `include_children`（默认 true）/ `direct_only` |
+| 金额尾差 | 账本汇总、账户余额、分析汇总按两位小数 half-up 舍入 |
+| 设备同步失败通知 | push + pull 连续失败 ≥3 次计数；`GET /devices/:id/sync-health` 返回详情 |
+| 逐项同步回执 | `return_results`、`operation_id` 持久化、`restore_after_change_id`；LWW 冲突返回 `winner` |
+| MCP 1.12 参数 | `list_transactions` 增加 `category_id` / `include_children` / `direct_only`；账户返回 `billing_day_rule` |
+| 云端周期规则（基础） | `mcp_state_records` + `recurring_executions`；`GET/POST /api/v1/ledgers/:id/recurring-rules`；每 5 分钟 Cron 生成到期交易；支持周期标签、暂停/恢复/删除、Web 预览 |
+| Web 静态路径安全 | Workers ASSETS 托管，不读本地文件系统，不受官方 Python 路径穿越问题影响 |
+| Cron | 由于当前 Cloudflare 账号免费档已有其他 4 条 cron，只保留一条 `*/5 * * * *`；每日清理合并到 UTC 19:00（北京时间 03:00）的首个 tick |
 
-数据库迁移 `migrations/0006_account_billing_day_rule.sql`：
+数据库迁移：
 
-```sql
-ALTER TABLE user_accounts ADD COLUMN billing_day_rule TEXT;
-```
+- `0006_account_billing_day_rule.sql`：`ALTER TABLE user_accounts ADD COLUMN billing_day_rule TEXT`
+- `0007_recurring_rules.sql`：`mcp_state_records`、`recurring_executions`
 
-只加字段，不改旧数据。
+均为新增/加列，不改旧数据。
 
-## 3. 未实现 / 部分实现
+## 3. 仍有限制 / 未完全对齐
 
 | 功能 | 状态 | 说明 |
 |---|---|---|
-| 信用卡本期账单 Web 页面 | 未移植 | 后端已存 `billing_day_rule`，但 Web 的账单周期计算/展示组件仍是 1.11 版本；App 4.2 可读写该字段 |
-| Web 交易时间到秒 | 未移植 | 后端本来存完整 ISO 时间；Web 页面仍按 1.11 的 `HH:mm` 展示 |
-| 分类排序 Web 设置入口 | 部分 | 后端可保存并随 `appearance_json` 同步；Web 1.12 的分类排序 UI 未移植 |
-| 一级分类 Web 汇总 UI | 部分 | 后端 `category_ranks` 已返回层级字段，Web 页面仍是 1.11 的平面排行展示 |
-| 云端周期账单标签 | 未实现 | 1.11 起云端周期账单整体未实现（依赖 MCP 状态表 + APScheduler），1.12 的“周期账单标签”随之不可用；`/version` 不声明 `recurring_rules_v1` |
-| 1.12 Web 大改 | 未整体移植 | 官方 1.12 前端 80+ 文件变更（信用卡、分类、时间、金额输入等），本次只同步版本号，避免引入未实现 API 的页面 |
-| 月度/年度报告一级分类汇总 | 部分 | 分析接口已有一级分类字段；年度报告前端未同步 |
-| MCP 工具 1.12 扩展 | 未移植 | 现有 MCP 读/写工具保持可用；官方 1.12 新增的一级分类/信用卡 MCP 参数未全部对齐 |
-
-未实现功能的完整清单见本文件；`docs/UPGRADE_1.11.0.md` 保留上一版说明。
+| 周期规则 App 4.2 迁移交接 | 部分 | Web/新规则可用；官方 `migrate/local_transactions/consumed_through/reviewed_mapping` 的本地规则接管与逐笔核对未实现，App 4.2 的“把本地周期规则交给 Cloud”不保证可用；`/version` 的 capabilities 仍只声明 `transaction_move_v1`，未声明 `recurring_rules_v1` |
+| 周期规则 DST 策略 | 部分 | 本地时间到 UTC 做了 IANA 时区换算，DST 不存在的本地时间会跳过；官方 `dst_policy=skip/first/second` 的完整歧义选择未逐字实现 |
+| 周期规则并发/操作回执 | 部分 | 用 `recurring_executions` 唯一键 + 固定交易 syncId 防重；未复用官方 `MCPWriteOperation` 的完整操作状态机 |
+| 备份异常通知 | 未实现 | Worker 备份计划/运行记录仍是占位实现，没有真实调度数据可生成 `backup_schedule_issue` |
+| `changed_fields` 完整 winner | 部分 | LWW conflict 返回 `winner`；官方对部分字段编辑的完整 materialized winner 未完全对齐 |
+| 附件 GC（0027） | 不需要/未实现 | 附件按 user+sha256 共享，Worker 没有自动删附件流程，不存在官方“分批上传暂缺附件被 GC”的问题 |
+| WS relay（0026） | 不需要 | 每用户一个 Durable Object |
+| PostgreSQL 空库迁移修复 | 不适用 | D1/SQLite |
+| MCP 其余 1.12 参数 | 部分 | 只补了 `list_transactions` 的一级分类筛选与账户 `billing_day_rule`；官方 1.12 其他 MCP 字段未全部逐项对齐 |
+| 旧 App 版本提示 | 已实现 | 最低 4.0.0、推荐 4.2.0；4.1.1 仍允许同步 |
 
 ## 4. 数据安全
 
@@ -63,14 +66,14 @@ ALTER TABLE user_accounts ADD COLUMN billing_day_rule TEXT;
 ```bash
 cd ~/dev/BeeCount-Cloud-Worker
 npx wrangler d1 export beecount-cloud --remote \
-  --output backups/d1-20261221-before-1.12.sql
+  --output backups/d1-<日期>-before-1.12.sql
 ```
 
 - 备份：`backups/d1-<日期>-before-1.12.sql`（未入库）
 - 迁移前：users 1、user_profiles 1、ledgers 1、read_tx 248、sync_changes 1127、user_categories 63、attachments 135、devices 7
-- 迁移 `0006` 只新增 `billing_day_rule` 字段，不删除、不重写任何账号/账本/交易
-- 账号表 `users`、`refresh_tokens`、`user_profiles` 不做变更；现有登录状态和账号信息保留
-- 部署后复核上述行数；如行数增加，是 App 正常同步写入
+- 迁移 `0006`/`0007` 只加列/新表，不删除、不重写账号或业务数据
+- 部署后：users 1、user_profiles 1、ledgers 1、read_tx 248、sync_changes 1127、user_categories 63、attachments 135；devices 由 7 变 8 是正常新设备登记
+- 账号表、refresh_tokens、user_profiles 未动，现有登录和账号信息保留
 
 ## 5. 部署步骤
 
@@ -98,5 +101,5 @@ curl -s https://<worker>.<subdomain>.workers.dev/api/v1/version
 ## 6. 回滚
 
 1. `npx wrangler rollback` 回退 Worker 版本；
-2. `billing_day_rule` 为新列，旧代码可忽略，无需立即删列；
+2. 新列为 null 可被旧代码忽略，新表不影响旧代码；
 3. 如必须回滚数据，使用备份导入新库验证后再切换，不要直接覆盖生产库。

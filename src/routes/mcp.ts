@@ -177,6 +177,9 @@ const readTools: Tool[] = [
       date_to: s('Inclusive end date, YYYY-MM-DD or ISO 8601.'),
       tx_type: s('expense, income or transfer.'),
       category: s('Category name (partial match).'),
+      category_id: s('Category syncId; defaults to including its child categories.'),
+      include_children: b('When filtering by category_id, include child categories. Default true.'),
+      direct_only: b('When filtering by category_id, only transactions directly on that category.'),
       account: s('Account name (partial match).'),
       q: s('Free text across note, category, account, tags and amount.'),
       limit: n('Maximum rows, 1-500. Default 100.'),
@@ -202,6 +205,27 @@ const readTools: Tool[] = [
       if (args.category) {
         where.push('category_name LIKE ?');
         binds.push(`%${args.category}%`);
+      }
+      if (args.category_id) {
+        const catId = String(args.category_id);
+        const cats = await all<any>(
+          env.DB,
+          `SELECT sync_id,name,kind,parent_sync_id FROM user_categories WHERE user_id = ?`,
+          ledger.user_id,
+        );
+        const ids = new Set<string>([catId]);
+        if (args.include_children !== false && args.direct_only !== true) {
+          for (const c of cats) if (c.parent_sync_id === catId) ids.add(c.sync_id);
+        }
+        const target = cats.find((c) => c.sync_id === catId);
+        const list = [...ids];
+        const clauses = [`category_sync_id IN (${list.map(() => '?').join(',')})`];
+        binds.push(...list);
+        if (target?.name) {
+          clauses.push('(category_sync_id IS NULL AND category_name = ?)');
+          binds.push(target.name);
+        }
+        where.push(`(${clauses.join(' OR ')})`);
       }
       if (args.account) {
         where.push('(account_name LIKE ? OR from_account_name LIKE ? OR to_account_name LIKE ?)');

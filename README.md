@@ -5,7 +5,7 @@
 不依赖 Containers、Postgres、常驻进程或本地磁盘。
 
 > 这是第三方社区移植，不是 BeeCount 官方发行版。原项目版权与许可见 `LICENSE` / `LICENSE_EN`；
-> API 语义对齐 1.12.0；前端沿用 1.11/1.12 的已移植部分，未移植功能见 [1.12.0 升级说明](docs/UPGRADE_1.12.0.md)。
+> API 与 Web 控制台已对齐 1.12.0；仍有限制见 [1.12.0 升级说明](docs/UPGRADE_1.12.0.md)。
 
 ---
 
@@ -41,10 +41,10 @@ Workers（Hono，~340 KB bundle）
 | 跨账本移动账单 | ✅ | 1.10.0 功能；准备/执行两个接口，revision 防并发、移动后旧设备重放不会复活 |
 | 通知中心 | ✅ / 部分 | 分类缺父级、设备连续同步失败；备份异常未实现（Worker 备份是占位） |
 | App 版本兼容门控 | ✅ | `/version` 返回最低/推荐版本；低于 4.0.0 的同步请求返回 426 |
-| 云端周期账单 | ❌ | 依赖官方 MCP 状态表 + APScheduler；Worker 不声明 `recurring_rules_v1`，App 继续用本地规则（1.12 周期标签随之不可用） |
-| 信用卡账单日归属 `billing_day_rule` | ✅ / 部分 | 账户字段读写/同步/快照已支持；Web 本期账单页面未移植 |
-| 分类排序偏好 `recording_category_sort` | ✅ / 部分 | profile 接口保存并跨设备同步；Web 设置 UI 未移植 |
-| 一级分类汇总/筛选 | ✅ / 部分 | analytics 返回层级字段，transactions 支持 include_children/direct_only；Web 1.12 展示未移植 |
+| 云端周期账单（基础） | ✅ / 部分 | D1 规则表 + 每 5 分钟 Cron + Web 周期账单页已实现；App 4.2 本地规则迁移交接、完整 DST/操作状态机未完全对齐，`/version` 暂不声明 `recurring_rules_v1` |
+| 信用卡本期账单 | ✅ | 账户字段读写/同步/快照 + Web 1.12 本期账单页面已移植 |
+| 分类排序偏好 `recording_category_sort` | ✅ | profile 保存/跨设备同步 + Web 1.12 分类排序 UI 已移植 |
+| 一级分类汇总/筛选 | ✅ | analytics 层级字段 + transactions include_children/direct_only + Web 1.12 展示 |
 | 金额尾差修复 | ✅ | 账本汇总、账户余额、分析汇总两位小数 half-up |
 | 共享账本（邀请码、成员、角色、转让） | ✅ | 成员上限 5，邀请码 24h、一次性 |
 | 附件（交易图 / 分类图标 / 头像） | ✅ | 存 R2，按 sha256 去重；缩略图直接回原图（无 Pillow） |

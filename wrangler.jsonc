@@ -35,7 +35,7 @@
   // 绑定自己的域名（需已托管在同一 Cloudflare 账号）时取消注释：
   // "routes": [{ "pattern": "beecount.example.com", "custom_domain": true }],
   "triggers": {
-    "crons": ["17 3 * * *"]
+    "crons": ["*/5 * * * *"]
   },
   "vars": {
     "APP_NAME": "BeeCount Cloud",

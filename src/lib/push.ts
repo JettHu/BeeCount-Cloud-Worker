@@ -177,12 +177,12 @@ export async function applyPush(
     lwwStatements.push(
       userGlobal
         ? env.DB.prepare(
-            `SELECT change_id, updated_at, updated_by_device_id, action FROM sync_changes
+            `SELECT change_id, updated_at, updated_by_device_id, action, payload_json, entity_type, entity_sync_id, ledger_id, scope FROM sync_changes
              WHERE user_id=? AND scope='user' AND entity_type=? AND entity_sync_id=?
              ORDER BY change_id DESC LIMIT 1`,
           ).bind(user.id, ch.entity_type, ch.entity_sync_id)
         : env.DB.prepare(
-            `SELECT change_id, updated_at, updated_by_device_id, action FROM sync_changes
+            `SELECT change_id, updated_at, updated_by_device_id, action, payload_json, entity_type, entity_sync_id, ledger_id, scope FROM sync_changes
              WHERE ledger_id=? AND entity_type=? AND entity_sync_id=?
              ORDER BY change_id DESC LIMIT 1`,
           ).bind(ledger!.id, ch.entity_type, ch.entity_sync_id),
@@ -283,7 +283,20 @@ export async function applyPush(
       if (cmp > 0 || (cmp === 0 && existingDevice > deviceId)) {
         rejected++;
         conflictCount++;
-        results[ch.index] = { status: 'conflict', change_id: Number(latest.change_id), reason: 'lww_rejected_older_change' };
+        results[ch.index] = {
+          status: 'conflict', change_id: Number(latest.change_id), reason: 'lww_rejected_older_change',
+          winner: {
+            change_id: Number(latest.change_id),
+            ledger_id: latest.scope === 'user' ? '__user_global__' : (ch.ledger?.external_id ?? ch.ledger_id ?? null),
+            entity_type: latest.entity_type,
+            entity_sync_id: latest.entity_sync_id,
+            action: latest.action,
+            payload: (() => { try { return JSON.parse(latest.payload_json || '{}'); } catch { return {}; } })(),
+            updated_at: latest.updated_at,
+            updated_by_device_id: latest.updated_by_device_id ?? null,
+            scope: latest.scope || 'ledger',
+          },
+        };
         if (conflictSamples.length < 20) {
           conflictSamples.push({
             reason: 'lww_rejected_older_change',
