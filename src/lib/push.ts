@@ -411,18 +411,21 @@ export async function applyPush(
             env.DB.prepare(
               `INSERT INTO user_accounts
                 (user_id,sync_id,name,account_type,currency,initial_balance,note,credit_limit,billing_day,
-                 payment_due_day,bank_name,card_last_four,hidden,source_change_id)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 payment_due_day,billing_day_rule,bank_name,card_last_four,hidden,source_change_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(user_id,sync_id) DO UPDATE SET
                  name=excluded.name, account_type=excluded.account_type, currency=excluded.currency,
                  initial_balance=excluded.initial_balance, note=excluded.note, credit_limit=excluded.credit_limit,
                  billing_day=excluded.billing_day, payment_due_day=excluded.payment_due_day,
+                 billing_day_rule=excluded.billing_day_rule,
                  bank_name=excluded.bank_name, card_last_four=excluded.card_last_four, hidden=excluded.hidden,
                  source_change_id=excluded.source_change_id`,
             ).bind(
               user.id, sid, String(p.name ?? ''), nullableStr(p.type), nullableStr(p.currency),
               nullableNum(p.initialBalance), nullableStr(p.note), nullableNum(p.creditLimit),
-              nullableInt(p.billingDay), nullableInt(p.paymentDueDay), nullableStr(p.bankName),
+              nullableInt(p.billingDay), nullableInt(p.paymentDueDay),
+              (['next_cycle', 'current_cycle'].includes(p.billingDayRule) ? p.billingDayRule : null),
+              nullableStr(p.bankName),
               nullableStr(p.cardLastFour), p.hidden ? 1 : 0, a.changeId,
             ),
           );

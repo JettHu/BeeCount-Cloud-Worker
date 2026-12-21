@@ -507,6 +507,7 @@ async function accountPayload(env: AppContext['Bindings'], userId: string, sid: 
   if (row?.credit_limit != null) p.creditLimit = row.credit_limit;
   if (row?.billing_day != null) p.billingDay = row.billing_day;
   if (row?.payment_due_day != null) p.paymentDueDay = row.payment_due_day;
+  if (row?.billing_day_rule) p.billingDayRule = row.billing_day_rule;
   if (row?.bank_name) p.bankName = row.bank_name;
   if (row?.card_last_four) p.cardLastFour = row.card_last_four;
   if (row) p.hidden = !!row.hidden;
@@ -523,6 +524,11 @@ async function accountPayload(env: AppContext['Bindings'], userId: string, sid: 
   if (patch.credit_limit !== undefined) p.creditLimit = patch.credit_limit === null ? null : toFloat(patch.credit_limit, 0);
   if (patch.billing_day !== undefined) p.billingDay = patch.billing_day === null ? null : toInt(patch.billing_day, 0);
   if (patch.payment_due_day !== undefined) p.paymentDueDay = patch.payment_due_day === null ? null : toInt(patch.payment_due_day, 0);
+  if (patch.billing_day_rule !== undefined) {
+    const rule = patch.billing_day_rule === null ? null : String(patch.billing_day_rule);
+    if (rule !== null && !['next_cycle', 'current_cycle'].includes(rule)) throw new HttpError(422, 'write validation failed: invalid billing_day_rule');
+    p.billingDayRule = rule;
+  }
   if (patch.bank_name !== undefined) p.bankName = strOrNull(patch.bank_name);
   if (patch.card_last_four !== undefined) p.cardLastFour = strOrNull(patch.card_last_four);
   if (patch.hidden !== undefined && patch.hidden !== null) p.hidden = !!patch.hidden;

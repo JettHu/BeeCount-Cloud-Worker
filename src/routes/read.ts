@@ -26,7 +26,7 @@ async function ledgerTotals(env: AppContext['Bindings'], ledgerId: string): Prom
      FROM read_tx WHERE ledger_id = ?`,
     ledgerId,
   );
-  return { tx: Number(row?.tx || 0), income: Number(row?.income || 0), expense: Number(row?.expense || 0), balance: Number(row?.balance || 0) };
+  return { tx: Number(row?.tx || 0), income: round2(Number(row?.income || 0)), expense: round2(Number(row?.expense || 0)), balance: round2(Number(row?.balance || 0)) };
 }
 
 /** Per-ledger transaction counts for every category, in one grouped query. */
@@ -366,12 +366,66 @@ type TxFilters = {
   txSyncId?: string;
   tagSyncId?: string;
   categorySyncId?: string;
+  includeChildren?: boolean;
+  directOnly?: boolean;
   accountSyncId?: string;
   amountMin?: number;
   amountMax?: number;
   dateFrom?: string;
   dateTo?: string;
 };
+
+type CatRow = {
+  sync_id: string;
+  name: string;
+  kind: string | null;
+  level: number | null;
+  parent_sync_id: string | null;
+  parent_name: string | null;
+};
+
+async function loadVisibleCategories(c: any, ledgers: any[]): Promise<CatRow[]> {
+  const userIds = [...new Set(ledgers.map((l) => l.user_id).filter(Boolean))];
+  if (!userIds.length) return [];
+  return all<CatRow>(
+    c.env.DB,
+    `SELECT sync_id,name,kind,level,parent_sync_id,parent_name FROM user_categories
+     WHERE user_id IN (${userIds.map(() => '?').join(',')})`,
+    ...userIds,
+  );
+}
+
+function categoryFilter(f: TxFilters, cats: CatRow[]): { sql: string; binds: unknown[] } | null {
+  if (!f.categorySyncId) return null;
+  const byId = new Map(cats.map((c) => [c.sync_id, c]));
+  const target = byId.get(f.categorySyncId);
+  const ids = new Set<string>([f.categorySyncId]);
+  const legacy = new Map<string, { name: string; kind: string }>();
+  const addLegacy = (c?: CatRow) => {
+    if (c?.name && c.kind) legacy.set(`${c.name}|${c.kind}`, { name: c.name, kind: c.kind });
+  };
+  addLegacy(target);
+  if (f.includeChildren !== false && !f.directOnly) {
+    for (const c of cats) {
+      if (c.parent_sync_id === f.categorySyncId) {
+        ids.add(c.sync_id);
+        addLegacy(c);
+      }
+    }
+  }
+  const clauses: string[] = [];
+  const binds: unknown[] = [...ids];
+  clauses.push(`category_sync_id IN (${[...ids].map(() => '?').join(',')})`);
+  if (legacy.size) {
+    const parts: string[] = [];
+    for (const { name, kind } of legacy.values()) {
+      parts.push('(category_name = ? AND COALESCE(category_kind, tx_type) = ?)');
+      binds.push(name, kind);
+    }
+    clauses.push(`(category_sync_id IS NULL AND (${parts.join(' OR ')}))`);
+  }
+  return { sql: `(${clauses.join(' OR ')})`, binds };
+}
 
 async function queryWorkspaceTransactions(c: any, f: TxFilters, limit: number, offset: number) {
   const ledgers = await visibleLedgers(c, f.ledgerId, f.userId);
@@ -398,8 +452,12 @@ async function queryWorkspaceTransactions(c: any, f: TxFilters, limit: number, o
     binds.push(f.txSyncId);
   }
   if (f.categorySyncId) {
-    where.push('category_sync_id = ?');
-    binds.push(f.categorySyncId);
+    const cats = await loadVisibleCategories(c, ledgers);
+    const cf = categoryFilter(f, cats);
+    if (cf) {
+      where.push(cf.sql);
+      binds.push(...cf.binds);
+    }
   }
   if (f.accountSyncId) {
     where.push('(account_sync_id = ? OR from_account_sync_id = ? OR to_account_sync_id = ?)');
@@ -448,6 +506,8 @@ function txFilters(c: any): TxFilters {
     txSyncId: q.tx_sync_id || '',
     tagSyncId: q.tag_sync_id || '',
     categorySyncId: q.category_sync_id || '',
+    includeChildren: q.include_children !== 'false',
+    directOnly: q.direct_only === 'true',
     accountSyncId: q.account_sync_id || '',
     amountMin: q.amount_min != null ? toFloat(q.amount_min, NaN) : undefined,
     amountMax: q.amount_max != null ? toFloat(q.amount_max, NaN) : undefined,
@@ -542,7 +602,7 @@ readRoutes.get('/workspace/accounts', async (c) => {
           row.sync_id,
           row.sync_id,
         );
-        const balance = Number(row.initial_balance || 0) + Number(agg?.delta || 0);
+        const balance = round2(Number(row.initial_balance || 0) + Number(agg?.delta || 0));
         seen.set(
           row.sync_id,
           mapAccount(row, {
@@ -743,16 +803,21 @@ readRoutes.get('/workspace/analytics', async (c) => {
   }
   const rows = await all<any>(
     c.env.DB,
-    `SELECT tx_type, COALESCE(native_amount,amount) AS amount, happened_at, category_name FROM read_tx WHERE ${where.join(' AND ')}`,
+    `SELECT tx_type, COALESCE(native_amount,amount) AS amount, happened_at, category_name, category_sync_id
+     FROM read_tx WHERE ${where.join(' AND ')}`,
     ...binds,
   );
+  const cats = await loadVisibleCategories(c, ledgers);
+  const catById = new Map(cats.map((cat) => [cat.sync_id, cat]));
   let income = 0;
   let expense = 0;
   let first: string | null = null;
   let last: string | null = null;
   const days = new Set<string>();
   const seriesMap = new Map<string, { expense: number; income: number }>();
-  const catMap = new Map<string, { income: number; expense: number; count: number }>();
+  type SubBucket = { category_id: string | null; category_name: string; income: number; expense: number; income_count: number; expense_count: number };
+  type CatBucket = SubBucket & { direct_income: number; direct_expense: number; direct_income_count: number; direct_expense_count: number; subs: Map<string, SubBucket> };
+  const catBuckets = new Map<string, CatBucket>();
   const catByBucket = new Map<string, Map<string, number>>();
   for (const r of rows) {
     const amt = Number(r.amount || 0);
@@ -763,21 +828,57 @@ readRoutes.get('/workspace/analytics', async (c) => {
     const bucket = bucketFor(scope, r.happened_at, tz, msd);
     if (!seriesMap.has(bucket)) seriesMap.set(bucket, { expense: 0, income: 0 });
     const slot = seriesMap.get(bucket)!;
-    const cat = (r.category_name || '').trim() || 'Uncategorized';
-    if (!catMap.has(cat)) catMap.set(cat, { income: 0, expense: 0, count: 0 });
-    const cs = catMap.get(cat)!;
-    cs.count += 1;
-    if (r.tx_type === 'income') {
+
+    const catId = r.category_sync_id ? String(r.category_sync_id) : null;
+    const cat = catId ? catById.get(catId) : undefined;
+    let topId: string | null = cat?.sync_id ?? null;
+    let topName = String(cat?.name || r.category_name || '').trim() || 'Uncategorized';
+    let sub: CatRow | null = null;
+    let direct = true;
+    if (cat && cat.level === 2 && cat.parent_sync_id) {
+      const parent = catById.get(cat.parent_sync_id);
+      if (parent) {
+        topId = parent.sync_id;
+        topName = parent.name || topName;
+        sub = cat;
+        direct = false;
+      }
+    }
+    const key = `${topId || topName}`;
+    if (!catBuckets.has(key)) {
+      catBuckets.set(key, {
+        category_id: topId, category_name: topName, income: 0, expense: 0,
+        income_count: 0, expense_count: 0, direct_income: 0, direct_expense: 0,
+        direct_income_count: 0, direct_expense_count: 0, subs: new Map(),
+      });
+    }
+    const cb = catBuckets.get(key)!;
+    const isIncome = r.tx_type === 'income';
+    const isExpense = r.tx_type === 'expense';
+    if (isIncome) { cb.income += amt; cb.income_count += 1; }
+    if (isExpense) { cb.expense += amt; cb.expense_count += 1; }
+    if (direct) {
+      if (isIncome) { cb.direct_income += amt; cb.direct_income_count += 1; }
+      if (isExpense) { cb.direct_expense += amt; cb.direct_expense_count += 1; }
+    } else if (sub) {
+      const skey = sub.sync_id;
+      if (!cb.subs.has(skey)) {
+        cb.subs.set(skey, { category_id: skey, category_name: sub.name, income: 0, expense: 0, income_count: 0, expense_count: 0 });
+      }
+      const sb = cb.subs.get(skey)!;
+      if (isIncome) { sb.income += amt; sb.income_count += 1; }
+      if (isExpense) { sb.expense += amt; sb.expense_count += 1; }
+    }
+
+    if (isIncome) {
       income += amt;
       slot.income += amt;
-      cs.income += amt;
-    } else if (r.tx_type === 'expense') {
+    } else if (isExpense) {
       expense += amt;
       slot.expense += amt;
-      cs.expense += amt;
       if (!catByBucket.has(bucket)) catByBucket.set(bucket, new Map());
       const bm = catByBucket.get(bucket)!;
-      bm.set(cat, (bm.get(cat) || 0) + amt);
+      bm.set(topName, (bm.get(topName) || 0) + amt);
     }
   }
   const series = [...seriesMap.entries()]
@@ -785,9 +886,32 @@ readRoutes.get('/workspace/analytics', async (c) => {
     .map(([bucket, v]) => ({ bucket, expense: round2(v.expense), income: round2(v.income), balance: round2(v.income - v.expense) }));
   let ranks: any[] = [];
   if (metric !== 'balance') {
-    const key = metric === 'income' ? 'income' : 'expense';
-    ranks = [...catMap.entries()]
-      .map(([name, v]) => ({ category_name: name, total: round2(v[key]), tx_count: v.count }))
+    const isIncome = metric === 'income';
+    ranks = [...catBuckets.values()]
+      .map((b) => {
+        const total = isIncome ? b.income : b.expense;
+        const count = isIncome ? b.income_count : b.expense_count;
+        const directTotal = isIncome ? b.direct_income : b.direct_expense;
+        const directCount = isIncome ? b.direct_income_count : b.direct_expense_count;
+        const subCategories = [...b.subs.values()]
+          .map((sub) => ({
+            category_id: sub.category_id,
+            category_name: sub.category_name,
+            total: round2(isIncome ? sub.income : sub.expense),
+            tx_count: isIncome ? sub.income_count : sub.expense_count,
+          }))
+          .filter((sub) => sub.total > 0)
+          .sort((a, z) => z.total - a.total || a.category_name.localeCompare(z.category_name));
+        return {
+          category_id: b.category_id,
+          category_name: b.category_name,
+          total: round2(total),
+          tx_count: count,
+          direct_total: round2(directTotal),
+          direct_tx_count: directCount,
+          sub_categories: subCategories,
+        };
+      })
       .filter((x) => x.total > 0)
       .sort((a, b) => b.total - a.total || a.category_name.localeCompare(b.category_name));
   }
@@ -816,7 +940,9 @@ readRoutes.get('/workspace/analytics', async (c) => {
 });
 
 function round2(n: number): number {
-  return Math.round(n * 100) / 100;
+  if (!Number.isFinite(n)) return n;
+  const r = Math.sign(n) * Math.round(Math.abs(n) * 100 + 1e-9) / 100;
+  return r === 0 ? 0 : r;
 }
 
 function median(values: number[]): number {

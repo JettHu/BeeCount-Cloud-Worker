@@ -1,15 +1,15 @@
 # BeeCount Cloud · Workers Edition
 
-把 [BeeCount-Cloud](https://github.com/TNT-Likely/BeeCount-Cloud) **1.11.0** 的后端搬到 Cloudflare Workers 免费档：
+把 [BeeCount-Cloud](https://github.com/TNT-Likely/BeeCount-Cloud) **1.12.0** 的后端搬到 Cloudflare Workers 免费档：
 **TypeScript + Hono + D1 + R2 + Durable Objects + Cron**，前端 React SPA 原样复用（同源托管）。
 不依赖 Containers、Postgres、常驻进程或本地磁盘。
 
 > 这是第三方社区移植，不是 BeeCount 官方发行版。原项目版权与许可见 `LICENSE` / `LICENSE_EN`；
-> 前端与 API 语义来自 1.11.0 源码，供个人自建使用；未移植功能见 [1.11.0 升级说明](docs/UPGRADE_1.11.0.md)。
+> API 语义对齐 1.12.0；前端沿用 1.11/1.12 的已移植部分，未移植功能见 [1.12.0 升级说明](docs/UPGRADE_1.12.0.md)。
 
 ---
 
-> 本次从 1.9.0 升级到 1.11.0 的完整功能矩阵、数据备份、部署与回滚见 **[docs/UPGRADE_1.11.0.md](docs/UPGRADE_1.11.0.md)**。
+> 当前升级到 1.12.0 的功能矩阵、数据备份、部署与回滚见 **[docs/UPGRADE_1.12.0.md](docs/UPGRADE_1.12.0.md)**；上一版见 [docs/UPGRADE_1.11.0.md](docs/UPGRADE_1.11.0.md)。
 
 ## 它长什么样
 
@@ -25,7 +25,7 @@ Workers（Hono，~340 KB bundle）
 ```
 
 - 单实例 Serverless，按请求计费；家庭 2–4 台设备的用量远低于免费额度。
-- 客户端协议兼容 1.11.0（App 4.0.x / 4.1.0）：`/sync/full`、`/sync/pull`、`/sync/push`、`/read/*`、`/write/*`。
+- 客户端协议兼容 1.12.0（App 4.0.x / 4.1.x / 4.2）：`/sync/full`、`/sync/pull`、`/sync/push`、`/read/*`、`/write/*`。
 - 手机 App 可以直接把服务器地址指向本 Worker（`https://<worker>.<subdomain>.workers.dev`）。
 
 ---
@@ -41,7 +41,11 @@ Workers（Hono，~340 KB bundle）
 | 跨账本移动账单 | ✅ | 1.10.0 功能；准备/执行两个接口，revision 防并发、移动后旧设备重放不会复活 |
 | 通知中心 | ✅ / 部分 | 分类缺父级、设备连续同步失败；备份异常未实现（Worker 备份是占位） |
 | App 版本兼容门控 | ✅ | `/version` 返回最低/推荐版本；低于 4.0.0 的同步请求返回 426 |
-| 云端周期账单 | ❌ | 依赖官方 MCP 状态表 + APScheduler；Worker 不声明 `recurring_rules_v1`，App 继续用本地规则 |
+| 云端周期账单 | ❌ | 依赖官方 MCP 状态表 + APScheduler；Worker 不声明 `recurring_rules_v1`，App 继续用本地规则（1.12 周期标签随之不可用） |
+| 信用卡账单日归属 `billing_day_rule` | ✅ / 部分 | 账户字段读写/同步/快照已支持；Web 本期账单页面未移植 |
+| 分类排序偏好 `recording_category_sort` | ✅ / 部分 | profile 接口保存并跨设备同步；Web 设置 UI 未移植 |
+| 一级分类汇总/筛选 | ✅ / 部分 | analytics 返回层级字段，transactions 支持 include_children/direct_only；Web 1.12 展示未移植 |
+| 金额尾差修复 | ✅ | 账本汇总、账户余额、分析汇总两位小数 half-up |
 | 共享账本（邀请码、成员、角色、转让） | ✅ | 成员上限 5，邀请码 24h、一次性 |
 | 附件（交易图 / 分类图标 / 头像） | ✅ | 存 R2，按 sha256 去重；缩略图直接回原图（无 Pillow） |
 | CSV 导入（预览 / 映射 / 执行） | ✅ | SSE 进度；单次最多 2000 笔、5 万行解析；映射会在执行时生效，默认跳过重复交易 |

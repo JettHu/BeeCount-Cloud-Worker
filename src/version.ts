@@ -1,8 +1,8 @@
 const FALLBACK_VERSION = '1.11.0';
 const DEFAULT_MIN_APP_VERSION = '4.0.0';
-const DEFAULT_RECOMMENDED_APP_VERSION = '4.1.0';
+const DEFAULT_RECOMMENDED_APP_VERSION = '4.2.0';
 
-export const APP_VERSION = '1.11.0';
+export const APP_VERSION = '1.12.0';
 export const APP_NAME = 'BeeCount Cloud';
 export const APP_VERSION_HEADER = 'X-BeeCount-App-Version';
 
@@ -21,8 +21,8 @@ type VersionEnv = {
 export function resolveVersionPolicy(env?: VersionEnv): VersionPolicy {
   return {
     version: (env?.APP_VERSION || APP_VERSION).trim(),
-    minAppVersion: (env?.MIN_APP_VERSION || DEFAULT_MIN_APP_VERSION).trim(),
-    recommendedAppVersion: (env?.RECOMMENDED_APP_VERSION || DEFAULT_RECOMMENDED_APP_VERSION).trim(),
+    minAppVersion: DEFAULT_MIN_APP_VERSION,
+    recommendedAppVersion: DEFAULT_RECOMMENDED_APP_VERSION,
   };
 }
 

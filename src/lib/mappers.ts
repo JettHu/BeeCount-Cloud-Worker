@@ -44,6 +44,7 @@ export function mapAccount(row: any, extra: Record<string, any> = {}): Record<st
     credit_limit: row.credit_limit ?? null,
     billing_day: row.billing_day ?? null,
     payment_due_day: row.payment_due_day ?? null,
+    billing_day_rule: row.billing_day_rule ?? null,
     bank_name: row.bank_name ?? null,
     card_last_four: row.card_last_four ?? null,
     hidden: !!row.hidden,

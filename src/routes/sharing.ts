@@ -365,6 +365,7 @@ sharingRoutes.get('/ledgers/:id/shared-resources', async (c) => {
       credit_limit: r.credit_limit,
       billing_day: r.billing_day,
       payment_due_day: r.payment_due_day,
+      billing_day_rule: r.billing_day_rule ?? null,
       bank_name: r.bank_name,
       card_last_four: r.card_last_four,
     })),

@@ -63,6 +63,7 @@ export async function buildSnapshot(env: Env, ledger: LedgerRow): Promise<Record
     if (row.credit_limit != null) acc.creditLimit = row.credit_limit;
     if (row.billing_day != null) acc.billingDay = row.billing_day;
     if (row.payment_due_day != null) acc.paymentDueDay = row.payment_due_day;
+    if (row.billing_day_rule) acc.billingDayRule = row.billing_day_rule;
     if (row.bank_name) acc.bankName = row.bank_name;
     if (row.card_last_four) acc.cardLastFour = row.card_last_four;
     acc.hidden = !!row.hidden;

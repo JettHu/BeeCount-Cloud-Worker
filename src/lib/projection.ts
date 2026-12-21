@@ -63,12 +63,12 @@ async function applyAccount(env: Env, userId: string, sid: string, ch: ChangeInp
   await run(
     env.DB,
     `INSERT INTO user_accounts
-      (user_id,sync_id,name,account_type,currency,initial_balance,note,credit_limit,billing_day,payment_due_day,bank_name,card_last_four,hidden,source_change_id)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      (user_id,sync_id,name,account_type,currency,initial_balance,note,credit_limit,billing_day,payment_due_day,billing_day_rule,bank_name,card_last_four,hidden,source_change_id)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(user_id,sync_id) DO UPDATE SET
        name=excluded.name, account_type=excluded.account_type, currency=excluded.currency,
        initial_balance=excluded.initial_balance, note=excluded.note, credit_limit=excluded.credit_limit,
-       billing_day=excluded.billing_day, payment_due_day=excluded.payment_due_day, bank_name=excluded.bank_name,
+       billing_day=excluded.billing_day, payment_due_day=excluded.payment_due_day, billing_day_rule=excluded.billing_day_rule, bank_name=excluded.bank_name,
        card_last_four=excluded.card_last_four, hidden=excluded.hidden, source_change_id=excluded.source_change_id`,
     userId,
     sid,
@@ -80,6 +80,9 @@ async function applyAccount(env: Env, userId: string, sid: string, ch: ChangeInp
     p.creditLimit !== undefined ? p.creditLimit : (existing?.credit_limit ?? null),
     p.billingDay !== undefined ? p.billingDay : (existing?.billing_day ?? null),
     p.paymentDueDay !== undefined ? p.paymentDueDay : (existing?.payment_due_day ?? null),
+    p.billingDayRule !== undefined
+      ? (['next_cycle', 'current_cycle'].includes(p.billingDayRule) ? p.billingDayRule : null)
+      : (existing?.billing_day_rule ?? null),
     p.bankName !== undefined ? p.bankName : (existing?.bank_name ?? null),
     p.cardLastFour !== undefined ? p.cardLastFour : (existing?.card_last_four ?? null),
     p.hidden !== undefined ? sqlBool(p.hidden) : (existing?.hidden ?? 0),

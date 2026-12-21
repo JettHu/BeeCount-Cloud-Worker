@@ -694,7 +694,7 @@ mcpRoutes.post('/', async (c) => {
         rpcResult(id, {
           protocolVersion: typeof requested === 'string' && requested ? requested : PROTOCOL_VERSION,
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: c.env.APP_NAME || 'BeeCount Cloud', version: c.env.APP_VERSION || '1.11.0-worker.0' },
+          serverInfo: { name: c.env.APP_NAME || 'BeeCount Cloud', version: c.env.APP_VERSION || '1.12.0-worker.0' },
           instructions:
             'BeeCount bookkeeping. Read tools list ledgers and transactions; write tools require the mcp:write scope. Ask the user before deleting anything.',
         }),

@@ -58,6 +58,27 @@ userRoutes.get('/profile/me', async (c) => {
   return json(profileOut(auth.user, await loadProfile(c.env, auth.user.id)));
 });
 
+function patchedAppearance(savedJson: string | null, body: Record<string, any>): string | null {
+  const hasAppearance = body.appearance !== undefined;
+  const hasSort = body.recording_category_sort !== undefined && body.recording_category_sort !== null;
+  if (!hasAppearance && !hasSort) return savedJson;
+  const saved = (parseJson<any>(savedJson, null) || {}) as Record<string, any>;
+  const incoming = body.appearance;
+  const appearance: Record<string, any> = hasAppearance
+    ? (incoming && typeof incoming === 'object' && !Array.isArray(incoming) ? { ...incoming } : {})
+    : { ...saved };
+  if (hasAppearance && saved.recording_category_sort !== undefined) {
+    // Older clients send an appearance snapshot without this key; keep it.
+    appearance.recording_category_sort = saved.recording_category_sort;
+  }
+  if (hasSort) {
+    const sort = String(body.recording_category_sort);
+    if (!['custom', 'count', 'recent'].includes(sort)) throw new HttpError(422, 'invalid recording_category_sort');
+    appearance.recording_category_sort = sort;
+  }
+  return Object.keys(appearance).length ? JSON.stringify(appearance) : null;
+}
+
 userRoutes.patch('/profile/me', writeScope, async (c) => {
   const auth = c.get('auth');
   const body = await readBody(c);
@@ -67,12 +88,7 @@ userRoutes.patch('/profile/me', writeScope, async (c) => {
     display_name: body.display_name !== undefined ? body.display_name : row?.display_name ?? null,
     income_is_red: body.income_is_red !== undefined ? (body.income_is_red == null ? null : body.income_is_red ? 1 : 0) : row?.income_is_red ?? null,
     theme_primary_color: body.theme_primary_color !== undefined ? body.theme_primary_color : row?.theme_primary_color ?? null,
-    appearance_json:
-      body.appearance !== undefined
-        ? body.appearance && Object.keys(body.appearance).length
-          ? JSON.stringify(body.appearance)
-          : null
-        : row?.appearance_json ?? null,
+    appearance_json: patchedAppearance(row?.appearance_json ?? null, body),
     ai_config_json:
       body.ai_config !== undefined
         ? body.ai_config && Object.keys(body.ai_config).length
