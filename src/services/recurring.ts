@@ -59,11 +59,18 @@ function cleanTz(tz: string): string {
   }
 }
 
+const formatterCache = new Map<string, Intl.DateTimeFormat>();
+
 function localParts(ms: number, tz: string): Wall {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
-  }).formatToParts(new Date(ms));
+  let formatter = formatterCache.get(tz);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat('en-CA', {
+      timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+    });
+    formatterCache.set(tz, formatter);
+  }
+  const parts = formatter.formatToParts(new Date(ms));
   const get = (type: string) => Number(parts.find((p) => p.type === type)?.value || 0);
   return { y: get('year'), mo: get('month'), d: get('day'), h: get('hour'), mi: get('minute'), s: get('second') };
 }
@@ -83,7 +90,7 @@ function tzOffsetMs(tz: string, ms: number): number {
 }
 
 /** All UTC instants whose local wall time equals `w` (0 = DST gap, 2 = ambiguous). */
-function localCandidates(w: Wall, tz: string): number[] {
+export function localCandidates(w: Wall, tz: string): number[] {
   const naive = wallToUtcMs(w);
   const offsets = new Set<number>();
   for (const deltaHours of [-36, -12, 0, 12, 36]) {

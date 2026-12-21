@@ -6,6 +6,16 @@ import { onlineUserCount } from '../lib/changes';
 import { buildSnapshot } from '../lib/snapshot';
 import { HttpError, json, nowIso, normalizeEmail, parseJson, sha256Hex, toInt, uuid } from '../lib/util';
 import { deleteOrphanCategory, listCategoryParentIssues } from '../services/category-orphans';
+import {
+  builtinBackupRemote,
+  createBackupSchedule,
+  deleteBackupSchedule,
+  getBackupRun,
+  listBackupRuns,
+  listBackupSchedules,
+  runBackupNow,
+  updateBackupSchedule,
+} from '../services/backups';
 
 export const adminRoutes = new Hono<AppContext>();
 adminRoutes.use('*', authMiddleware(), requireAdmin());
@@ -546,33 +556,86 @@ adminRoutes.post('/backups/restore', async (c) => {
   return json({ restored: true, ledger_id: externalId, change_id: changeId });
 });
 
-// Legacy adapter endpoints used by the current admin panel; rclone is not
-// available in Workers, so configuration surfaces stay read-only/empty.
-adminRoutes.get('/backup/rclone-config', async () => json({ configured: false, remotes: [] }));
-adminRoutes.get('/backup/remotes', async () => json([]));
+// Backup schedules/runs are backed by the built-in Cloudflare R2 bucket. The
+// upstream rclone remotes do not exist in Workers, so remote management is
+// read-only for remote_id 1 and schedules write snapshot artifacts to R2.
+function backupRemoteId(c: any): number {
+  const id = Number(c.req.param('id'));
+  if (!Number.isInteger(id) || id !== 1) throw new HttpError(404, 'Backup remote not found');
+  return id;
+}
+
+adminRoutes.get('/backup/rclone-config', async () => json({ configured: true, remotes: [builtinBackupRemote()] }));
+adminRoutes.get('/backup/remotes', async () => json([builtinBackupRemote()]));
 adminRoutes.post('/backup/remotes', async () => {
-  throw new HttpError(501, 'rclone remotes are not available in the Workers build; use R2 artifacts instead.');
+  throw new HttpError(501, 'Only the built-in Cloudflare R2 backup target is available in the Workers build.');
 });
-adminRoutes.patch('/backup/remotes/:id', async () => {
-  throw new HttpError(501, 'rclone remotes are not available in the Workers build');
+adminRoutes.patch('/backup/remotes/:id', async (c) => {
+  backupRemoteId(c);
+  throw new HttpError(501, 'The built-in Cloudflare R2 backup target is read-only.');
 });
-adminRoutes.delete('/backup/remotes/:id', async () => json({ ok: true }));
-adminRoutes.get('/backup/remotes/:id/reveal', async () => json({ password: null }));
-adminRoutes.post('/backup/remotes/:id/test', async () => json({ success: false, message: 'rclone is not available in the Workers build' }));
-adminRoutes.get('/backup/schedules', async () => json([]));
-adminRoutes.post('/backup/schedules', async () => {
-  throw new HttpError(501, 'Scheduled rclone backups are not available; the daily Cron exports to R2 instead.');
+adminRoutes.delete('/backup/remotes/:id', async (c) => {
+  backupRemoteId(c);
+  throw new HttpError(501, 'The built-in Cloudflare R2 backup target cannot be deleted.');
 });
-adminRoutes.patch('/backup/schedules/:id', async () => json({ ok: true }));
-adminRoutes.delete('/backup/schedules/:id', async () => json({ ok: true }));
-adminRoutes.post('/backup/schedules/:id/run-now', async () => json({ ok: false, message: 'not available' }));
-adminRoutes.get('/backup/runs', async () => json({ items: [], total: 0 }));
-adminRoutes.get('/backup/runs/:id', async (c) => json({ id: c.req.param('id'), status: 'unavailable' }));
+adminRoutes.get('/backup/remotes/:id/reveal', async (c) => {
+  backupRemoteId(c);
+  return json({ id: 1, name: 'Cloudflare R2', backend_type: 'r2', encrypted: false, config: {}, age_passphrase: '' });
+});
+adminRoutes.post('/backup/remotes/:id/test', async (c) => {
+  backupRemoteId(c);
+  if (!c.env.BUCKET) return json({ ok: false, error: 'R2 is not configured', listing: null });
+  const list = await c.env.BUCKET.list({ prefix: 'backups/', limit: 10 });
+  return json({ ok: true, error: null, listing: list.objects.map((o) => o.key) });
+});
+
+adminRoutes.get('/backup/schedules', async (c) => {
+  const auth = c.get('auth');
+  return json(await listBackupSchedules(c.env, auth.user.id));
+});
+adminRoutes.post('/backup/schedules', async (c) => {
+  const auth = c.get('auth');
+  return json(await createBackupSchedule(c.env, auth.user.id, await readBody(c)));
+});
+adminRoutes.patch('/backup/schedules/:id', async (c) => {
+  const auth = c.get('auth');
+  return json(await updateBackupSchedule(c.env, auth.user.id, Number(c.req.param('id')), await readBody(c)));
+});
+adminRoutes.delete('/backup/schedules/:id', async (c) => {
+  const auth = c.get('auth');
+  return json(await deleteBackupSchedule(c.env, auth.user.id, Number(c.req.param('id'))));
+});
+adminRoutes.post('/backup/schedules/:id/run-now', async (c) => {
+  const auth = c.get('auth');
+  return json(await runBackupNow(c.env, auth.user.id, Number(c.req.param('id'))));
+});
+
+adminRoutes.get('/backup/runs', async (c) => {
+  const auth = c.get('auth');
+  const scheduleIdRaw = c.req.query('schedule_id');
+  const scheduleId = scheduleIdRaw ? Number(scheduleIdRaw) : null;
+  return json(await listBackupRuns(c.env, auth.user.id, {
+    scheduleId: Number.isInteger(scheduleId) ? scheduleId : null,
+    limit: toInt(c.req.query('limit'), 20),
+    offset: toInt(c.req.query('offset'), 0),
+  }));
+});
+adminRoutes.get('/backup/runs/:id', async (c) => {
+  const auth = c.get('auth');
+  return json(await getBackupRun(c.env, auth.user.id, Number(c.req.param('id'))));
+});
+
 adminRoutes.get('/backup/restores', async () => json({ items: [], total: 0 }));
-adminRoutes.get('/backup/restores/:id', async () => json({ id: null, status: 'unavailable' }));
+adminRoutes.get('/backup/restores/:id', async (c) => json({
+  run_id: Number(c.req.param('id')) || null,
+  phase: 'unavailable',
+  started_at: null, finished_at: null, bytes_total: null, bytes_downloaded: null,
+  error_message: 'Use /admin/backups/restore with an R2 artifact id from the run targets.',
+  extracted_path: null, source_remote_id: null, source_remote_name: null, backup_filename: null,
+}));
 adminRoutes.delete('/backup/restores/:id', async () => json({ ok: true }));
 adminRoutes.post('/backup/runs/:id/prepare-restore', async () => {
-  throw new HttpError(501, 'Use /admin/backups/restore with an R2 artifact id.');
+  throw new HttpError(501, 'Use /admin/backups/restore with an R2 artifact id from the run targets.');
 });
 adminRoutes.post('/backups/upload-db', async () => {
   throw new HttpError(501, 'Use /admin/backups/create (JSON snapshot into R2) instead of uploading a SQLite file.');

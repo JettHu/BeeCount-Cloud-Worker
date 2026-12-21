@@ -15,7 +15,7 @@ Worker 已升级到 **1.12.0-worker.0**，并补上了上一版标注为“未�
 - 设备同步失败 push/pull 双向计数、设备同步健康接口、逐项回执的 LWW conflict winner
 - MCP `list_transactions` 增加 `category_id` / `include_children` / `direct_only`
 
-第二轮继续补齐后，App 4.2 周期规则迁移交接、完整 DST 策略、执行状态机、`changed_fields` 完整事件与回执 winner、旧客户端同步保护均已实现（见第 2 节）；仅备份计划/异常通知等依赖真实备份子系统的部分仍未实现，见第 3 节。
+第二轮继续补齐后，App 4.2 周期规则迁移交接、完整 DST 策略、执行状态机、`changed_fields` 完整事件与回执 winner、旧客户端同步保护，以及基于内置 Cloudflare R2 的备份计划/运行记录/`backup_schedule_issue` 通知均已实现；剩余差异见第 3 节。
 
 ## 2. 已实现
 
@@ -37,6 +37,8 @@ Worker 已升级到 **1.12.0-worker.0**，并补上了上一版标注为“未�
 | App 4.2 周期规则接管 | `migrate` / `local_transactions` / `reviewed_mapping` / `consumed_through` / `last_generated_date` / `distinct` / `automatic`；`recurring_handoff` 持久回执与 `mcp_source_references` 历史映射；`HISTORY_CONFLICT` / `SIMILAR_RULE` / `REVISION_CONFLICT` / `OCCURRENCE_PENDING`；`/version` 声明 `recurring_rules_v1` |
 | 旧客户端同步保护 | 有 Cloud 周期规则或交接回执的账本：旧协议上传流水/快照返回 426；`X-BeeCount-Recurring: cloud-v1` 下未核对的 `localRecurringOrigin` 流水返回 409；已删除的周期流水返回 `HISTORY_CONFLICT`，过期 `restoredSnapshot` 返回 `restore_deleted_transaction` |
 | `changed_fields` 完整同步事件 | 部分字段更新与现有行 materialize 合并后写入完整事件；`return_results` 返回 materialized `winner`（含 LWW 冲突） |
+| 备份计划与运行记录 | `backup_schedules` / `backup_runs`；内置 R2 远端（`remote_id=1`）；`/admin/backup/schedules` CRUD、`run-now`、`/admin/backup/runs` 查询；每 5 分钟 Cron 按 `cron_expr`（Asia/Shanghai）触发，R2 快照沿用 `backups/<ledger>/<id>.json` 可被 `/admin/backups/restore` 恢复；按 `retention_days` 清理本计划旧产物 |
+| 备份异常通知 | 管理员通知中心 `backup_schedule_issue`：最近一次 `partial`、连续 2 次失败或超过计划时间 1 小时未成功执行（`overdue`），已读状态持久化 |
 | Web 静态路径安全 | Workers ASSETS 托管，不读本地文件系统，不受官方 Python 路径穿越问题影响 |
 | Cron | 由于当前 Cloudflare 账号免费档已有其他 4 条 cron，只保留一条 `*/5 * * * *`；每日清理合并到 UTC 19:00（北京时间 03:00）的首个 tick |
 
@@ -45,6 +47,7 @@ Worker 已升级到 **1.12.0-worker.0**，并补上了上一版标注为“未�
 - `0006_account_billing_day_rule.sql`：`ALTER TABLE user_accounts ADD COLUMN billing_day_rule TEXT`
 - `0007_recurring_rules.sql`：`mcp_state_records`、`recurring_executions`
 - `0008_recurring_handoff.sql`：`mcp_source_references`（只新增表与索引，不改旧表）
+- `0009_backup_schedules.sql`：`backup_schedules`、`backup_runs`（只新增表与索引，不改旧表）
 
 均为新增/加列，不改旧数据。
 
@@ -57,7 +60,7 @@ Worker 已升级到 **1.12.0-worker.0**，并补上了上一版标注为“未�
 | 周期规则并发/操作回执 | 已实现（Worker 等价） | `executing` 状态 + 版本守卫 + 固定交易 syncId + `recurring_executions` 唯一键；5 分钟过期 claim 可恢复；执行中更新返回 `409 OCCURRENCE_PENDING`。未另建 `mcp_write_operations` 表 |
 | `changed_fields` 完整 winner | 已实现 | 部分字段更新与现有交易/账本 materialize 合并后写入完整事件；`return_results` 返回 materialized `winner` |
 | 旧客户端同步保护 | 已实现 | 受保护账本旧协议金融变更返回 426；未核对的本地周期流水返回 409；删除的周期流水不可由 `restoredSnapshot` 复活，且不丢弃同批其他变更 |
-| 备份异常通知 | 仍未实现 | Worker 没有官方 rclone 备份计划/运行子系统（管理端 `backup/schedules`、`backup/runs` 仍是占位），没有真实调度数据可生成 `backup_schedule_issue`；现有 `/admin/backups/*` R2 快照端点保留 |
+| 备份异常通知 | 已实现（R2 内置目标） | 备份目标固定为 Workers 绑定的 R2 bucket（`remote_id=1`，管理端 remote 为只读内置项），不支持官方 rclone 外部远端；备份为账本 JSON 快照而非整库 SQLite；恢复走 `/admin/backups/restore` 的 R2 artifact id，`prepare-restore` 仍不可用 |
 | 附件 GC（0027） | 不需要/未实现 | 附件按 user+sha256 共享，Worker 没有自动删附件流程，不存在官方“分批上传暂缺附件被 GC”的问题 |
 | WS relay（0026） | 不需要 | 每用户一个 Durable Object |
 | PostgreSQL 空库迁移修复 | 不适用 | D1/SQLite |
@@ -82,7 +85,7 @@ npx wrangler d1 export beecount-cloud --remote \
 
 ## 5. 部署步骤
 
-本轮（第二轮补齐）新增迁移 `0008_recurring_handoff.sql`（只创建 `mcp_source_references` 表与索引，不改旧表）；部署后 `/api/v1/version` 的 capabilities 应包含 `transaction_move_v1` 与 `recurring_rules_v1`。
+本轮（第二轮补齐）新增迁移 `0008_recurring_handoff.sql`（`mcp_source_references`）与 `0009_backup_schedules.sql`（`backup_schedules`、`backup_runs`），均只新增表；部署前后业务行数一致，账号与业务数据不受迁移影响。
 
 
 ```bash

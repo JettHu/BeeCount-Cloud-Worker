@@ -17,6 +17,7 @@ import { mcpRoutes } from './routes/mcp';
 import { notificationRoutes } from './routes/notifications';
 import { recurringRoutes } from './routes/recurring';
 import { runDueRecurring } from './services/recurring';
+import { runDueBackups } from './services/backups';
 import type { Env } from './env';
 import { resolveVersionPolicy } from './version';
 
@@ -147,5 +148,6 @@ export default {
       ctx.waitUntil(cleanup(env));
     }
     ctx.waitUntil(runDueRecurring(env).catch((err) => console.error('recurring tick failed', err)));
+    ctx.waitUntil(runDueBackups(env).catch((err) => console.error('backup tick failed', err)));
   },
 } satisfies ExportedHandler<Env>;
