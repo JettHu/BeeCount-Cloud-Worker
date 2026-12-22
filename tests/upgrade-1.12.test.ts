@@ -93,9 +93,12 @@ describe('1.12.0 upgrade features', () => {
     expect(rank.sub_categories[0].category_id).toBe(childId);
   });
   it('creates a cloud recurring rule and generates a due transaction', async () => {
+    const todayShanghai = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+    }).format(new Date());
     const data = {
       name: 'Rent', transaction: { tx_type: 'expense', amount: 12, note: 'rent' },
-      frequency: 'monthly', interval: 1, starts_at: '2026-12-21', time_zone: 'Asia/Shanghai', enabled: true,
+      frequency: 'monthly', interval: 1, starts_at: todayShanghai, time_zone: 'Asia/Shanghai', enabled: true,
     };
     const clientId = crypto.randomUUID();
     const preview = await call('/ledgers/b112/recurring-rules', {
