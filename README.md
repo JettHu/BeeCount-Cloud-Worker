@@ -268,5 +268,5 @@ tests/                miniflare 集成测试
 
 ## 许可
 
-移植代码沿用原仓库的双许可（见 `LICENSE`、`LICENSE_EN`）。前端源码来自 BeeCount-Cloud 1.9.0，
+移植代码沿用原仓库的双许可（见 `LICENSE`、`LICENSE_EN`）。前端源码来自 BeeCount-Cloud，
 其版权归原作者所有。使用前请自行确认你的部署场景符合原许可。
