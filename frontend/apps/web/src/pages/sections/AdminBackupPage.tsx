@@ -79,9 +79,9 @@ export function AdminBackupPage() {
   const stale = state.updated && Date.now() - Date.parse(state.updated) > 26*3600000
   return <section className="space-y-4 p-6">
     <h2 className="text-xl font-semibold">服务器备份</h2>
-    <p>每天北京时间 04:00 自动创建加密快照。本机保留两份，坚果云保留最近 14 份成功备份。</p>
-    <p>{state.status === 'uploaded' ? '坚果云上传成功' : state.status === 'local-only' ?
-      '仅完成本地备份，坚果云还未配置。' : state.status === 'failed' ? '备份失败，请检查服务器任务日志。' : '等待首次备份。'}</p>
+    <p>每天北京时间 04:00 自动创建加密快照。本机保留两份，Google Drive 保留最近 30 份成功备份。</p>
+    <p>{state.status === 'uploaded' ? 'Google Drive 上传成功' : state.status === 'local-only' ?
+      '仅完成本地备份，Google Drive 还未配置。' : state.status === 'failed' ? '备份失败，请检查服务器任务日志。' : '等待首次备份。'}</p>
     {stale && <p role="alert">已超过 26 小时未更新，请检查定时任务。</p>}
     {state.updated && <p>最近执行时间 {new Date(state.updated).toLocaleString()}</p>}
     {state.lastUpload && <p>最近上传版本 {state.lastUpload}（UTC）</p>}

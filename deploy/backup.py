@@ -1,4 +1,4 @@
-"""Daily SQLite snapshot, immutable encrypted objects, optional WebDAV replication."""
+"""Daily SQLite snapshot, immutable encrypted objects, optional Google Drive replication."""
 
 import fcntl, gzip, hashlib, json, os, re, shutil, sqlite3, subprocess, sys, tempfile
 from datetime import datetime, timezone
@@ -7,9 +7,9 @@ from pathlib import Path
 BIN = Path("/opt/beecount/bin")
 STORE = Path(os.getenv("BC_STORE", "/var/backups/beecount"))
 DATA = Path(os.getenv("BC_DATA", "/var/lib/beecount"))
-CONFIG = Path("/etc/beecount/rclone.conf")
+CONFIG = Path("/var/backups/beecount/credentials/rclone.conf")
 RECIPIENT = Path("/etc/beecount/recipient")
-REMOTE = "nut:BeeCount-HK-v1/"
+REMOTE = "gdrive:BeeCount-HK-v1/"
 os.umask(0o077)
 
 
@@ -41,7 +41,7 @@ def remote(*args):
             "--retries-sleep",
             "15s",
             "--tpslimit",
-            "0.3",
+            "3",
             "--transfers",
             "1",
             "--checkers",
@@ -130,7 +130,7 @@ def backup():
     print("Local encrypted snapshot ready", name, flush=True)
     if not CONFIG.exists():
         publish("local-only")
-        print("WebDAV credentials missing. Local snapshot only.")
+        print("Google Drive credentials missing. Local snapshot only.")
         return
     remote("mkdir", REMOTE)
     sizes = {
@@ -155,12 +155,12 @@ def backup():
     (STORE / "remote" / (stamp + ".json")).write_text(json.dumps(digests))
     rotate(
         STORE / "remote",
-        14,
+        30,
         lambda n: remote("deletefile", REMOTE + n) if n in verified else None,
     )
     (STORE / "last-upload").write_text(stamp)
     publish("uploaded")
-    print("WebDAV upload verified", name)
+    print("Google Drive upload verified", name)
 
 
 def restore(name, dest, identity, cloud):

@@ -1,5 +1,5 @@
 [Unit]
-Description=Encrypted BeeCount snapshot and WebDAV upload
+Description=Encrypted BeeCount snapshot and Google Drive upload
 After=network-online.target
 [Service]
 Type=oneshot
