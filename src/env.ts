@@ -1,4 +1,5 @@
 export interface Env {
+  SYSTEM_BACKUP?: boolean;
   DB: D1Database;
   ASSETS: Fetcher;
   BUCKET?: R2Bucket;

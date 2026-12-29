@@ -1,0 +1,6 @@
+[Unit]
+Description=Renew only the independent BeeCount IP certificate
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/beecount/current/deploy/renew.sh

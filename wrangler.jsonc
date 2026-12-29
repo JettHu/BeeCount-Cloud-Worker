@@ -2,7 +2,7 @@
   // 通用模板配置。真实资源 id / 域名只放在你自己的部署仓库里，不要提交回公开仓库。
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "beecount-cloud-worker",
-  "main": "src/index.ts",
+  "main": "src/worker.ts",
   "compatibility_date": "2025-09-01",
   "compatibility_flags": ["nodejs_compat"],
   "assets": {

@@ -8,7 +8,7 @@ const dec = new TextDecoder();
 /* ------------------------------------------------------------------ */
 // PBKDF2-SHA256. Iterations are kept low enough for the Workers free plan's
 // 10 ms CPU budget; raise with care (README explains the trade-off).
-const PBKDF2_ITERATIONS = 12_000;
+const PBKDF2_ITERATIONS = 'Bun' in globalThis ? 600_000 : 12_000;
 
 function toB64(bytes: Uint8Array): string {
   let s = '';

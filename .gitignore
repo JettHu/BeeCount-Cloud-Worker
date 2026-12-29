@@ -11,3 +11,9 @@ frontend/apps/web/dist/
 .dev.vars
 coverage/
 backups/
+.local/
+*.sqlite*
+*.db*
+*.pem
+*.age
+.env.*

@@ -1,0 +1,29 @@
+[Unit]
+Description=BeeCount family ledger
+After=network.target
+StartLimitBurst=4
+StartLimitIntervalSec=120
+
+[Service]
+User=beecount
+Group=beecount
+WorkingDirectory=/opt/beecount/current
+EnvironmentFile=/etc/beecount/env
+LoadCredential=key:/etc/beecount/key.pem
+LoadCredential=cert:/etc/beecount/cert.pem
+ExecStart=/opt/beecount/bin/bun native/server.ts
+Restart=on-failure
+RestartSec=6
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/beecount
+MemoryHigh=192M
+MemoryMax=256M
+CPUWeight=30
+TasksMax=48
+
+[Install]
+WantedBy=multi-user.target

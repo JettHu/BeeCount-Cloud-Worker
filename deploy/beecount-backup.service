@@ -1,0 +1,17 @@
+[Unit]
+Description=Encrypted BeeCount snapshot and WebDAV upload
+After=network-online.target
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/beecount/current/deploy/backup.py
+Nice=15
+CPUWeight=10
+IOWeight=10
+MemoryMax=192M
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/backups/beecount
+NoNewPrivileges=yes
+TimeoutStartSec=45min
