@@ -17,3 +17,6 @@ backups/
 *.pem
 *.age
 .env.*
+google-desktop.json
+client_secret*.json
+rclone.conf
