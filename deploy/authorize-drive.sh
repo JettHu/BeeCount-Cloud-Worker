@@ -8,7 +8,7 @@ exec 9>credentials/auth.lock
 flock -n 9 || { echo "Authorization already running" >&2; exit 1; }
 rclone=/opt/beecount/bin/rclone
 target=credentials/rclone.conf
-if [[ ! -s "$target" ]]; then
+if [[ ! -s "$target" || ${1:-enable} == renew ]]; then
   tmp=$(mktemp -d credentials/auth.XXXXXXXX)
   trap 'rm -rf "$tmp"' EXIT
   # Only accept an installed-app JSON over SSH stdin. No client secrets in argv.
@@ -34,6 +34,7 @@ if not c.get('gdrive','client_id') or not c.get('gdrive','client_secret') or c.g
 PY
   "$rclone" --config "$tmp/rclone.conf" mkdir gdrive:BeeCount-HK-v1
   chmod 600 "$tmp/rclone.conf"
+  # Keep the previous credentials until the new login can access Drive.
   mv "$tmp/rclone.conf" "$target"
 fi
 systemctl start beecount-backup.service
