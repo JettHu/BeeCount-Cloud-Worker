@@ -20,3 +20,26 @@ backups/
 google-desktop.json
 client_secret*.json
 rclone.conf
+
+# Local recovery keys, signing material and private connection settings
+*.agekey
+*.key
+*.p12
+*.pfx
+*.jks
+*.keychain-db
+id_rsa
+id_ed25519
+.ssh/
+.config/beecount-hk/
+recovery.agekey.*
+.dev.vars.*
+rclone.conf.*
+credentials.json
+service-account*.json
+google-desktop*.json
+*.sql.gz
+*.sql.dump
+*.dump
+BeeCount-Recovery/
+BeeCount-HK-v1/
