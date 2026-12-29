@@ -605,6 +605,7 @@ const readTools: Tool[] = [
     scope: 'read',
     async run(env, auth, args) {
       const ledger = await resolveLedger(env, auth.user.id, optStr(args, 'ledger_id'));
+      const isOwner = ledger.user_id === auth.user.id;
       const where = ['user_id = ?'];
       const binds: unknown[] = [ledger.user_id];
       const accountType = optStr(args, 'account_type');
@@ -612,12 +613,18 @@ const readTools: Tool[] = [
         where.push('account_type = ?');
         binds.push(accountType);
       }
+      if (!isOwner) {
+        where.push('hidden = 0', 'exclude_from_total = 0');
+      }
       const rows = await all<any>(
         env.DB,
         `SELECT * FROM user_accounts WHERE ${where.join(' AND ')} ORDER BY name`,
         ...binds,
       );
-      return rows.map((r) => mapAccount(r, { ledger_id: ledger.external_id }));
+      return rows.map((r) => mapAccount(r, {
+        ledger_id: ledger.external_id,
+        ...(isOwner ? {} : { initial_balance: 0.0 }),
+      }));
     },
   },
   {
@@ -802,7 +809,7 @@ const readTools: Tool[] = [
         env.DB,
         `SELECT * FROM read_tx WHERE ledger_id IN (${ph})
           AND (note LIKE ? OR category_name LIKE ? OR account_name LIKE ? OR tags_csv LIKE ? OR CAST(amount AS TEXT) LIKE ?)
-         ORDER BY happened_at DESC LIMIT ?`,
+         ORDER BY happened_at DESC, sync_id DESC LIMIT ?`,
         ...ids,
         like,
         like,
@@ -1064,7 +1071,7 @@ mcpRoutes.post('/', async (c) => {
         rpcResult(id, {
           protocolVersion: typeof requested === 'string' && requested ? requested : PROTOCOL_VERSION,
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: c.env.APP_NAME || 'BeeCount Cloud', version: c.env.APP_VERSION || '1.12.0-worker.0' },
+          serverInfo: { name: c.env.APP_NAME || 'BeeCount Cloud', version: c.env.APP_VERSION || '1.13.0-worker.0' },
           instructions:
             'BeeCount bookkeeping. Read tools list ledgers and transactions; write tools require the mcp:write scope. Ask the user before deleting anything.',
         }),

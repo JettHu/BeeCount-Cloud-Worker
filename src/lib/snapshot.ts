@@ -67,6 +67,7 @@ export async function buildSnapshot(env: Env, ledger: LedgerRow): Promise<Record
     if (row.bank_name) acc.bankName = row.bank_name;
     if (row.card_last_four) acc.cardLastFour = row.card_last_four;
     acc.hidden = !!row.hidden;
+    acc.excludeFromTotal = !!row.exclude_from_total;
     return acc;
   });
 

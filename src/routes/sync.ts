@@ -270,6 +270,14 @@ syncRoutes.get('/full', anyRead, async (c) => {
   if (ledgerChangeId === 0) return json({ ledger_id: externalId, snapshot: null, latest_cursor: latestCursor });
 
   const snapshot = await buildSnapshot(c.env, ledger);
+  const snapshotOut = (ledger.role || 'owner') === 'owner'
+    ? snapshot
+    : {
+        ...snapshot,
+        accounts: (snapshot.accounts || []).map((acc: any) =>
+          acc && typeof acc === 'object' ? { ...acc, initialBalance: 0.0 } : acc,
+        ),
+      };
   return json({
     ledger_id: externalId,
     latest_cursor: latestCursor,
@@ -279,7 +287,7 @@ syncRoutes.get('/full', anyRead, async (c) => {
       entity_type: 'ledger_snapshot',
       entity_sync_id: externalId,
       action: 'upsert',
-      payload: { content: JSON.stringify(snapshot), metadata: { source: 'lazy_rebuild' } },
+      payload: { content: JSON.stringify(snapshotOut), metadata: { source: 'lazy_rebuild' } },
       updated_at: nowIso(),
       updated_by_device_id: null,
       scope: 'ledger',

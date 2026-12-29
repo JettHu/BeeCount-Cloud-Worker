@@ -7,6 +7,7 @@ import { HttpError, json, nowIso, parseJson, toFloat, toInt, uuid } from '../lib
 import { createLedger, getLedgerByExternal, requireLedger, type LedgerRow } from '../lib/ledger';
 import { applyLedgerChange, applyUserChange, type ChangeInput } from '../lib/projection';
 import { sha256Hex } from '../lib/util';
+import { ensureMaterialCategoryIcon } from '../services/category-icon';
 
 export const writeRoutes = new Hono<AppContext>();
 
@@ -182,13 +183,16 @@ async function broadcastSharedResource(
       ledger.id,
       ownerUserId,
     );
+    const eventPayload = resourceType === 'account' && action !== 'delete'
+      ? { ...payload, initialBalance: 0.0 }
+      : payload;
     for (const m of members) {
       await broadcastToUser(env, m.user_id, {
         type: 'shared_resource_change',
         ledgerId: ledger.external_id,
         resourceType,
         action,
-        payload,
+        payload: eventPayload,
       });
     }
   }
@@ -366,6 +370,45 @@ export function applyTxPatch(payload: Record<string, any>, body: Record<string, 
   return out;
 }
 
+const LIABILITY_ACCOUNT_TYPES = new Set(['credit_card', 'loan']);
+
+async function validateSharedLedgerTxReferences(
+  env: AppContext['Bindings'],
+  ledger: LedgerRow,
+  actorUserId: string,
+  payload: Record<string, any>,
+): Promise<void> {
+  if (actorUserId === ledger.user_id) return;
+  const refs: [string, string][] = [];
+  for (const field of ['accountId', 'fromAccountId', 'toAccountId']) {
+    const value = payload[field];
+    if (typeof value === 'string' && value.trim()) refs.push([field, value.trim()]);
+  }
+  if (refs.length) {
+    const ids = [...new Set(refs.map((r) => r[1]))];
+    const rows = await all<any>(
+      env.DB,
+      `SELECT sync_id FROM user_accounts WHERE user_id = ? AND sync_id IN (${ids.map(() => '?').join(',')})`,
+      ledger.user_id,
+      ...ids,
+    );
+    const ok = new Set(rows.map((r) => String(r.sync_id)));
+    for (const [field, sid] of refs) {
+      if (!ok.has(sid)) throw new HttpError(400, `write validation failed: ${field} does not belong to ledger owner's accounts`);
+    }
+  }
+  const cat = payload.categoryId;
+  if (typeof cat === 'string' && cat.trim()) {
+    const row = await one<any>(
+      env.DB,
+      `SELECT 1 AS x FROM user_categories WHERE user_id = ? AND sync_id = ?`,
+      ledger.user_id,
+      cat.trim(),
+    );
+    if (!row) throw new HttpError(400, 'write validation failed: category_id does not belong to ledger owner\'s categories');
+  }
+}
+
 writeRoutes.post('/ledgers/:id/transactions', async (c) => {
   const auth = c.get('auth');
   const externalId = c.req.param('id');
@@ -386,6 +429,7 @@ writeRoutes.post('/ledgers/:id/transactions', async (c) => {
   payload.txIndex = await nextTxIndex(c.env, ledger.id);
   if (body.exclude_from_stats === undefined) payload.excludeFromStats = false;
   if (body.exclude_from_budget === undefined) payload.excludeFromBudget = false;
+  await validateSharedLedgerTxReferences(c.env, ledger, auth.user.id, payload);
 
   const changeId = await emitLedger(c.env, ledger, auth.user.id, 'transaction', txId, 'upsert', payload, deviceIdOf(c));
   const res = commitMeta(externalId, baseChangeId, changeId, txId);
@@ -408,6 +452,7 @@ writeRoutes.patch('/ledgers/:id/transactions/:txId', async (c) => {
   const payload = applyTxPatch(await txPayloadFromRow(c.env, row, ledger), body);
   payload.updatedByUserId = auth.user.id;
   if (!payload.createdByUserId) payload.createdByUserId = row.created_by_user_id || auth.user.id;
+  await validateSharedLedgerTxReferences(c.env, ledger, auth.user.id, payload);
   const changeId = await emitLedger(c.env, ledger, auth.user.id, 'transaction', txId, 'upsert', payload, deviceIdOf(c));
   return json(commitMeta(externalId, baseChangeId, changeId, txId));
 });
@@ -511,14 +556,22 @@ async function accountPayload(env: AppContext['Bindings'], userId: string, sid: 
   if (row?.bank_name) p.bankName = row.bank_name;
   if (row?.card_last_four) p.cardLastFour = row.card_last_four;
   if (row) p.hidden = !!row.hidden;
+  if (row) p.excludeFromTotal = !!row.exclude_from_total;
 
   if (patch.name !== undefined) {
     const name = String(patch.name || '').trim();
     if (!name) throw new HttpError(422, 'write validation failed: name is required');
     p.name = name;
   }
-  if (patch.account_type !== undefined) p.type = strOrNull(patch.account_type);
-  if (patch.currency !== undefined) p.currency = strOrNull(patch.currency);
+  if (patch.account_type !== undefined) {
+    const newType = strOrNull(patch.account_type);
+    const oldType = row?.account_type ? String(row.account_type).trim() : null;
+    if (oldType && (LIABILITY_ACCOUNT_TYPES.has(oldType) !== LIABILITY_ACCOUNT_TYPES.has(newType || ''))) {
+      throw new HttpError(422, 'write validation failed: cannot switch between asset and liability account types');
+    }
+    p.type = newType;
+  }
+  if (patch.currency !== undefined) p.currency = patch.currency === null ? null : (String(patch.currency).trim().toUpperCase() || null);
   if (patch.initial_balance !== undefined) p.initialBalance = patch.initial_balance === null ? null : toFloat(patch.initial_balance, 0);
   if (patch.note !== undefined) p.note = strOrNull(patch.note);
   if (patch.credit_limit !== undefined) p.creditLimit = patch.credit_limit === null ? null : toFloat(patch.credit_limit, 0);
@@ -532,6 +585,7 @@ async function accountPayload(env: AppContext['Bindings'], userId: string, sid: 
   if (patch.bank_name !== undefined) p.bankName = strOrNull(patch.bank_name);
   if (patch.card_last_four !== undefined) p.cardLastFour = strOrNull(patch.card_last_four);
   if (patch.hidden !== undefined && patch.hidden !== null) p.hidden = !!patch.hidden;
+  if (patch.exclude_from_total !== undefined && patch.exclude_from_total !== null) p.excludeFromTotal = !!patch.exclude_from_total;
   return p;
 }
 
@@ -660,7 +714,7 @@ export async function categoryPayload(env: AppContext['Bindings'], userId: strin
       if (p.level === 2) throw new HttpError(400, 'write validation failed: child category requires a parent');
     }
   }
-  return p;
+  return ensureMaterialCategoryIcon(p);
 }
 
 writeRoutes.post('/ledgers/:id/categories', async (c) => {

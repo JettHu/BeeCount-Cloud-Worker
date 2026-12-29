@@ -5,6 +5,8 @@ import { applyLedgerChange, applyUserChange, txFromRow, type ChangeInput } from 
 import { broadcastToLedger, broadcastToUser } from './changes';
 import { HttpError, nowIso, parseJson, sqlBool, toFloat, toInt } from './util';
 import { createLedger, getLedgerByExternal, listAccessibleLedgers, type LedgerRow } from './ledger';
+import { ensureMaterialCategoryIcon } from '../services/category-icon';
+import { CategoryIntegrityError, validateCategoryUpsertPayload } from '../services/category-integrity';
 
 const USER_GLOBAL_TYPES = new Set(['account', 'category', 'tag', 'exchange_rate_override']);
 
@@ -228,6 +230,61 @@ async function checkProtectedPush(
       }
     }
   }
+}
+
+/** Merge a partial user-global payload with the existing projection row. */
+async function mergeUserEntityPayload(
+  env: Env,
+  userId: string,
+  entityType: string,
+  syncId: string,
+  payload: Record<string, any>,
+): Promise<Record<string, any>> {
+  if (entityType === 'account') {
+    const row = await one<any>(env.DB, `SELECT * FROM user_accounts WHERE user_id=? AND sync_id=?`, userId, syncId);
+    if (!row) return payload;
+    const base: Record<string, any> = { syncId };
+    if (row.name != null) base.name = row.name;
+    if (row.account_type != null) base.type = row.account_type;
+    if (row.currency != null) base.currency = row.currency;
+    if (row.initial_balance != null) base.initialBalance = row.initial_balance;
+    if (row.note != null) base.note = row.note;
+    if (row.credit_limit != null) base.creditLimit = row.credit_limit;
+    if (row.billing_day != null) base.billingDay = row.billing_day;
+    if (row.payment_due_day != null) base.paymentDueDay = row.payment_due_day;
+    if (row.billing_day_rule != null) base.billingDayRule = row.billing_day_rule;
+    if (row.bank_name != null) base.bankName = row.bank_name;
+    if (row.card_last_four != null) base.cardLastFour = row.card_last_four;
+    base.hidden = !!row.hidden;
+    base.excludeFromTotal = !!row.exclude_from_total;
+    return { ...base, ...payload };
+  }
+  if (entityType === 'category') {
+    const row = await one<any>(env.DB, `SELECT * FROM user_categories WHERE user_id=? AND sync_id=?`, userId, syncId);
+    if (!row) return payload;
+    const base: Record<string, any> = { syncId };
+    if (row.name != null) base.name = row.name;
+    if (row.kind != null) base.kind = row.kind;
+    if (row.level != null) base.level = row.level;
+    if (row.sort_order != null) base.sortOrder = row.sort_order;
+    if (row.icon != null) base.icon = row.icon;
+    if (row.icon_type != null) base.iconType = row.icon_type;
+    if (row.custom_icon_path != null) base.customIconPath = row.custom_icon_path;
+    if (row.icon_cloud_file_id != null) base.iconCloudFileId = row.icon_cloud_file_id;
+    if (row.icon_cloud_sha256 != null) base.iconCloudSha256 = row.icon_cloud_sha256;
+    if (row.parent_name != null) base.parentName = row.parent_name;
+    if (row.parent_sync_id != null) base.parentSyncId = row.parent_sync_id;
+    return { ...base, ...payload };
+  }
+  if (entityType === 'tag') {
+    const row = await one<any>(env.DB, `SELECT * FROM user_tags WHERE user_id=? AND sync_id=?`, userId, syncId);
+    if (!row) return payload;
+    const base: Record<string, any> = { syncId };
+    if (row.name != null) base.name = row.name;
+    if (row.color != null) base.color = row.color;
+    return { ...base, ...payload };
+  }
+  return payload;
 }
 
 /**
@@ -552,6 +609,24 @@ export async function applyPush(
       if (!payload.updatedByUserId) payload.updatedByUserId = user.id;
       if (!payload.createdByUserId) payload.createdByUserId = user.id;
     }
+    if (ch.userGlobal && action !== 'delete' && ['account', 'category', 'tag'].includes(ch.entity_type)) {
+      payload = await mergeUserEntityPayload(env, user.id, ch.entity_type, ch.entity_sync_id, payload);
+      if (ch.entity_type === 'account') {
+        if (payload.type !== undefined && payload.type !== null) payload.type = String(payload.type).trim() || null;
+        if (payload.currency !== undefined && payload.currency !== null) payload.currency = String(payload.currency).trim().toUpperCase() || null;
+      }
+      if (ch.entity_type === 'category') {
+        try {
+          payload = await validateCategoryUpsertPayload(env, user.id, ch.entity_sync_id, payload);
+        } catch (err) {
+          if (!(err instanceof CategoryIntegrityError)) throw err;
+          rejected++;
+          results[ch.index] = { status: 'rejected', change_id: null, reason: err.message };
+          continue;
+        }
+        payload = ensureMaterialCategoryIcon(payload);
+      }
+    }
     winners.push({ index: ch.index, raw: { ...ch, action }, ledger: ch.ledger, userGlobal: ch.userGlobal, payload, updatedAt: incomingAt });
   }
 
@@ -655,14 +730,15 @@ export async function applyPush(
             env.DB.prepare(
               `INSERT INTO user_accounts
                 (user_id,sync_id,name,account_type,currency,initial_balance,note,credit_limit,billing_day,
-                 payment_due_day,billing_day_rule,bank_name,card_last_four,hidden,source_change_id)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 payment_due_day,billing_day_rule,bank_name,card_last_four,hidden,exclude_from_total,source_change_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(user_id,sync_id) DO UPDATE SET
                  name=excluded.name, account_type=excluded.account_type, currency=excluded.currency,
                  initial_balance=excluded.initial_balance, note=excluded.note, credit_limit=excluded.credit_limit,
                  billing_day=excluded.billing_day, payment_due_day=excluded.payment_due_day,
                  billing_day_rule=excluded.billing_day_rule,
                  bank_name=excluded.bank_name, card_last_four=excluded.card_last_four, hidden=excluded.hidden,
+                 exclude_from_total=excluded.exclude_from_total,
                  source_change_id=excluded.source_change_id`,
             ).bind(
               user.id, sid, String(p.name ?? ''), nullableStr(p.type), nullableStr(p.currency),
@@ -670,7 +746,7 @@ export async function applyPush(
               nullableInt(p.billingDay), nullableInt(p.paymentDueDay),
               (['next_cycle', 'current_cycle'].includes(p.billingDayRule) ? p.billingDayRule : null),
               nullableStr(p.bankName),
-              nullableStr(p.cardLastFour), p.hidden ? 1 : 0, a.changeId,
+              nullableStr(p.cardLastFour), p.hidden ? 1 : 0, p.excludeFromTotal ? 1 : 0, a.changeId,
             ),
           );
           projectionStatements.push(
@@ -864,6 +940,9 @@ export async function applyPush(
     await broadcastToUser(env, user.id, { type: 'sync_change', ledgerId: '__user_global__', serverCursor: maxCursor, serverTimestamp: now });
   }
   for (const ev of sharedFanout) {
+    const eventPayload = ev.type === 'account' && ev.action !== 'delete'
+      ? { ...ev.payload, initialBalance: 0.0 }
+      : ev.payload;
     const shared = await all<any>(
       env.DB,
       `SELECT l.external_id, m.user_id FROM ledgers l
@@ -879,7 +958,7 @@ export async function applyPush(
         ledgerId: row.external_id,
         resourceType: ev.type,
         action: ev.action,
-        payload: ev.payload,
+        payload: eventPayload,
       });
     }
   }

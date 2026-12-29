@@ -1,15 +1,15 @@
 # BeeCount Cloud · Workers Edition
 
-把 [BeeCount-Cloud](https://github.com/TNT-Likely/BeeCount-Cloud) **1.12.0** 的后端搬到 Cloudflare Workers 免费档：
+把 [BeeCount-Cloud](https://github.com/TNT-Likely/BeeCount-Cloud) **1.13.0** 的后端搬到 Cloudflare Workers 免费档：
 **TypeScript + Hono + D1 + R2 + Durable Objects + Cron**，前端 React SPA 原样复用（同源托管）。
 不依赖 Containers、Postgres、常驻进程或本地磁盘。
 
-> 这是第三方社区移植，不是 BeeCount 官方发行版。原项目版权与许可见 `LICENSE` / `LICENSE_EN`；
-> API 与 Web 控制台已对齐 1.12.0；仍有限制见 [1.12.0 升级说明](docs/UPGRADE_1.12.0.md)。
+> 这是第三方社区移植，不是 BeeCount 官方发行版。原项目版权与许可见 `LICENSE`（AGPL-3.0-only）；
+> API 与 Web 控制台已对齐 1.13.0；仍有限制见 [1.13.0 升级说明](docs/UPGRADE_1.13.0.md)。
 
 ---
 
-> 当前升级到 1.12.0 的功能矩阵、数据备份、部署与回滚见 **[docs/UPGRADE_1.12.0.md](docs/UPGRADE_1.12.0.md)**；上一版见 [docs/UPGRADE_1.11.0.md](docs/UPGRADE_1.11.0.md)。
+> 当前升级到 1.13.0 的功能矩阵、数据备份、部署与回滚见 **[docs/UPGRADE_1.13.0.md](docs/UPGRADE_1.13.0.md)**；上一版见 [docs/UPGRADE_1.12.0.md](docs/UPGRADE_1.12.0.md)。
 
 ## 它长什么样
 
@@ -25,7 +25,7 @@ Workers（Hono，~340 KB bundle）
 ```
 
 - 单实例 Serverless，按请求计费；家庭 2–4 台设备的用量远低于免费额度。
-- 客户端协议兼容 1.12.0（App 4.0.x / 4.1.x / 4.2）：`/sync/full`、`/sync/pull`、`/sync/push`、`/read/*`、`/write/*`。
+- 客户端协议兼容 1.13.0（App 4.0.x – 4.3）：`/sync/full`、`/sync/pull`、`/sync/push`、`/read/*`、`/write/*`。
 - 手机 App 可以直接把服务器地址指向本 Worker（`https://<worker>.<subdomain>.workers.dev`）。
 
 ---
@@ -268,5 +268,6 @@ tests/                miniflare 集成测试
 
 ## 许可
 
-移植代码沿用原仓库的双许可（见 `LICENSE`、`LICENSE_EN`）。前端源码来自 BeeCount-Cloud，
-其版权归原作者所有。使用前请自行确认你的部署场景符合原许可。
+自 BeeCount Cloud 1.13.0 起，上游及移植代码采用 GNU Affero General Public License v3.0 only
+（`AGPL-3.0-only`，见 `LICENSE`）。前端源码来自 BeeCount-Cloud，其版权归原作者所有；
+如通过网络向用户提供服务，请遵守 AGPL-3.0 第 13 条的对应源码提供义务。

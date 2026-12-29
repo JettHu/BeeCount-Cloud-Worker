@@ -48,6 +48,7 @@ export function mapAccount(row: any, extra: Record<string, any> = {}): Record<st
     bank_name: row.bank_name ?? null,
     card_last_four: row.card_last_four ?? null,
     hidden: !!row.hidden,
+    exclude_from_total: !!row.exclude_from_total,
     last_change_id: row.source_change_id ?? 0,
     ...extra,
   };

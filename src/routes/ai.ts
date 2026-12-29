@@ -107,21 +107,26 @@ function normalizeDrafts(result: any) {
 async function ledgerContext(c: any, ledgerId?: string | null) {
   const auth = c.get('auth');
   let currency = 'CNY';
-  let accounts = await all<any>(c.env.DB, `SELECT name FROM user_accounts WHERE user_id = ?`, auth.user.id);
+  let accounts = await all<any>(c.env.DB, `SELECT name FROM user_accounts WHERE user_id = ? AND hidden = 0`, auth.user.id);
   let categories = await all<any>(c.env.DB, `SELECT name, kind FROM user_categories WHERE user_id = ?`, auth.user.id);
   if (ledgerId) {
     const ledger = await one<any>(
       c.env.DB,
-      `SELECT l.* FROM ledgers l JOIN ledger_members m ON m.ledger_id=l.id WHERE l.external_id=? AND m.user_id=? AND l.deleted_at IS NULL`,
+      `SELECT l.*, m.role AS role FROM ledgers l JOIN ledger_members m ON m.ledger_id=l.id
+       WHERE l.external_id=? AND m.user_id=? AND l.deleted_at IS NULL`,
       ledgerId,
       auth.user.id,
     );
     if (ledger) {
       currency = ledger.currency || 'CNY';
-      const owner = await one<any>(c.env.DB, `SELECT user_id FROM ledgers WHERE id = ?`, ledger.id);
-      if (owner?.user_id && owner.user_id !== auth.user.id) {
-        accounts = await all<any>(c.env.DB, `SELECT name FROM user_accounts WHERE user_id = ?`, owner.user_id);
-        categories = await all<any>(c.env.DB, `SELECT name, kind FROM user_categories WHERE user_id = ?`, owner.user_id);
+      if (ledger.user_id !== auth.user.id) {
+        const ownerAccounts = await all<any>(
+          c.env.DB,
+          `SELECT name FROM user_accounts WHERE user_id = ? AND hidden = 0 AND exclude_from_total = 0`,
+          ledger.user_id,
+        );
+        accounts = ownerAccounts;
+        categories = await all<any>(c.env.DB, `SELECT name, kind FROM user_categories WHERE user_id = ?`, ledger.user_id);
       }
     }
   }

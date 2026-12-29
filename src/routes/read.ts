@@ -5,6 +5,8 @@ import { HttpError, csvEscape, localDateKey, monthKey, parseJson, toFloat, toInt
 import { all, one } from '../lib/db';
 import { listAccessibleLedgers, requireLedger, type LedgerRow } from '../lib/ledger';
 import { mapAccount, mapBudget, mapCategory, mapLedger, mapTag, mapTx } from '../lib/mappers';
+import { annualBounds, AnnualEmptyYear, AnnualProblem, buildAnnualStory } from '../services/annual-story';
+import { localCandidates, localParts, nextOccurrence, type RuleData, type Wall } from '../services/recurring';
 
 export const readRoutes = new Hono<AppContext>();
 
@@ -210,8 +212,8 @@ readRoutes.get('/ledgers/:id/transactions', async (c) => {
 
 readRoutes.get('/ledgers/:id/accounts', async (c) => {
   const l = await requireLedger(c.env, c.get('auth').user.id, c.req.param('id'));
-  const rows = await all<any>(c.env.DB, `SELECT * FROM user_accounts WHERE user_id=? ORDER BY name`, l.user_id);
-  return c.json(rows.map((r) => mapAccount(r, { ledger_id: null, ledger_name: null })));
+  const rows = await all<any>(c.env.DB, `SELECT * FROM user_accounts WHERE user_id=? ORDER BY name`, c.get('auth').user.id);
+  return c.json(rows.map((r) => mapAccount(r, { ledger_id: l.external_id, ledger_name: l.name })));
 });
 
 readRoutes.get('/ledgers/:id/categories', async (c) => {
@@ -257,7 +259,10 @@ readRoutes.get('/ledgers/:id/budgets/usage', async (c) => {
     if (!children.has(cat.parent_sync_id)) children.set(cat.parent_sync_id, []);
     children.get(cat.parent_sync_id)!.push(cat.sync_id);
   }
-  const { start, end } = budgetPeriod(new Date(), l.month_start_day || 1, c.req.query('tz_offset_minutes'));
+  const includeRecurring = ['true', '1'].includes(String(c.req.query('include_recurring') || '').toLowerCase());
+  const timeZone = c.req.query('time_zone') || null;
+  const tzOffsetRaw = c.req.query('tz_offset_minutes');
+  const { start, end } = budgetPeriodZoned(Date.now(), l.month_start_day || 1, tzOffsetRaw, timeZone);
   const txs = await all<any>(
     c.env.DB,
     `SELECT category_sync_id, COALESCE(native_amount,amount) AS amount FROM read_tx
@@ -276,15 +281,91 @@ readRoutes.get('/ledgers/:id/budgets/usage', async (c) => {
   for (const b of dedup.values()) {
     let used = 0;
     if ((b.budget_type || 'total') === 'total') {
-      used = txs.reduce((s, t) => s + Number(t.amount || 0), 0);
+      used = txs.reduce((sum, t) => sum + Number(t.amount || 0), 0);
     } else if (b.category_sync_id) {
       const ids = new Set<string>([b.category_sync_id, ...(children.get(b.category_sync_id) || [])]);
-      used = txs.filter((t) => ids.has(t.category_sync_id)).reduce((s, t) => s + Number(t.amount || 0), 0);
+      used = txs.filter((t) => ids.has(t.category_sync_id)).reduce((sum, t) => sum + Number(t.amount || 0), 0);
     }
-    items.push({ budget_id: b.sync_id, used: Math.round(used * 100) / 100 });
+    items.push({ budget_id: b.sync_id, used: round2(used) });
   }
-  return c.json({ items });
+  if (!includeRecurring) return c.json({ items });
+  const estimate = await computeRecurringReserve(c.env, l, Date.parse(start), Date.parse(end), timeZone, toInt(tzOffsetRaw, 0));
+  return c.json({
+    items,
+    period_start: start,
+    period_end: end,
+    recurring_reserve: estimate ? estimate.total : null,
+    recurring_reserve_items: estimate ? estimate.items : null,
+  });
 });
+
+async function computeRecurringReserve(
+  env: AppContext['Bindings'],
+  ledger: LedgerRow,
+  startMs: number,
+  endMs: number,
+  zone: string | null,
+  tzOffsetMinutes: number,
+): Promise<{ total: number; items: { due_date: string; name: string; amount: number }[] } | null> {
+  const schedules = await all<any>(
+    env.DB,
+    `SELECT status, data_json FROM mcp_state_records
+     WHERE ledger_id = ? AND kind = 'recurring_rule'
+       AND status IN ('active', 'executing') AND next_due_at < ?`,
+    ledger.id,
+    new Date(endMs).toISOString(),
+  );
+  if (!schedules.length) {
+    return { total: 0, items: [] };
+  }
+  let accounts: any[] | null = null;
+  const baseCurrency = String(ledger.currency || 'CNY').trim().toUpperCase();
+  const pending: { due_date: string; name: string; amount: number }[] = [];
+  for (const row of schedules) {
+    const data = parseJson<RuleData>(row.data_json, { rule: {} } as any);
+    const rule = data.rule;
+    if (!rule || !rule.time_zone) continue;
+    const tx = rule.transaction || {};
+    if (rule.enabled === false || (tx.tx_type || 'expense') !== 'expense' || tx.exclude_from_budget) continue;
+    let index = Number(data.next_index || 0);
+    let found = nextOccurrence(data, index, startMs);
+    if (found.due === null || found.due >= endMs) continue;
+    if (row.status === 'executing') return null;
+    let account: any = null;
+    if (tx.account_id || tx.account) {
+      if (accounts === null) {
+        accounts = await all<any>(env.DB, `SELECT * FROM user_accounts WHERE user_id = ?`, ledger.user_id);
+      }
+      const matches = accounts.filter((a) =>
+        tx.account_id ? a.sync_id === tx.account_id : a.name === tx.account,
+      );
+      if (matches.length !== 1 || matches[0].hidden) continue;
+      account = matches[0];
+    }
+    let amount = tx.native_amount;
+    if (amount === null || amount === undefined) {
+      const currency = String(tx.currency || (account ? account.currency : '') || baseCurrency).trim().toUpperCase();
+      if (currency !== baseCurrency) return null;
+      amount = tx.amount;
+    }
+    let due: number | null = found.due;
+    let i = found.index;
+    while (due !== null && due < endMs) {
+      const p = zone ? localParts(due, zone) : null;
+      const dueDate = p
+        ? `${p.y}-${String(p.mo).padStart(2, '0')}-${String(p.d).padStart(2, '0')}`
+        : localDateKey(new Date(due).toISOString(), tzOffsetMinutes);
+      pending.push({ due_date: dueDate, name: String(rule.name || ''), amount: Number(amount || 0) });
+      i += 1;
+      const next = nextOccurrence(data, i);
+      due = next.due;
+      i = next.index;
+    }
+  }
+  pending.sort((a, b) => (a.due_date < b.due_date ? -1 : a.due_date > b.due_date ? 1 : a.name.localeCompare(b.name) || a.amount - b.amount));
+  const total = round2(pending.reduce((sum, item) => sum + Number(item.amount || 0), 0));
+  return { total, items: pending };
+}
 
 readRoutes.get('/ledgers/:id/stats', async (c) => {
   const l = await requireLedger(c.env, c.get('auth').user.id, c.req.param('id'));
@@ -575,49 +656,48 @@ readRoutes.get('/workspace/transactions.csv', async (c) => {
 });
 
 readRoutes.get('/workspace/accounts', async (c) => {
+  const auth = c.get('auth');
   const ledgerId = c.req.query('ledger_id') || null;
-  const ledgers = await visibleLedgers(c, ledgerId, c.req.query('user_id') || null);
-  const seen = new Map<string, any>();
-  for (const l of ledgers) {
-    const rows = await all<any>(c.env.DB, `SELECT * FROM user_accounts WHERE user_id=?`, l.user_id);
-    for (const row of rows) {
-      const prev = seen.get(row.sync_id);
-      if (!prev || Number(prev.source_change_id) < Number(row.source_change_id)) {
-        const agg = await one<any>(
-          c.env.DB,
-          `SELECT COUNT(*) AS tx_count,
-             COALESCE(SUM(CASE WHEN tx_type='income' AND (account_sync_id=? OR to_account_sync_id=?) THEN amount
-                               WHEN tx_type='expense' AND (account_sync_id=? OR from_account_sync_id=?) THEN -amount
-                               WHEN tx_type='transfer' AND from_account_sync_id=? THEN -amount
-                               WHEN tx_type='transfer' AND to_account_sync_id=? THEN amount ELSE 0 END),0) AS delta
-           FROM read_tx WHERE ledger_id=? AND (account_sync_id=? OR from_account_sync_id=? OR to_account_sync_id=?)`,
-          row.sync_id,
-          row.sync_id,
-          row.sync_id,
-          row.sync_id,
-          row.sync_id,
-          row.sync_id,
-          l.id,
-          row.sync_id,
-          row.sync_id,
-          row.sync_id,
-        );
-        const balance = round2(Number(row.initial_balance || 0) + Number(agg?.delta || 0));
-        seen.set(
-          row.sync_id,
-          mapAccount(row, {
-            ledger_id: l.external_id,
-            ledger_name: l.name,
-            created_by_user_id: l.user_id,
-            created_by_email: null,
-            tx_count: Number(agg?.tx_count || 0),
-            balance,
-          }),
-        );
-      }
-    }
+  const userFilter = c.req.query('user_id') || null;
+  let ledgers = await visibleLedgers(c, ledgerId, userFilter);
+  if (!ledgerId) ledgers = ledgers.filter((l) => l.user_id === auth.user.id);
+  if (!ledgers.length) return c.json([]);
+  const ledgerIds = ledgers.map((l) => l.id);
+  const ph = ledgerIds.map(() => '?').join(',');
+  const rows = await all<any>(c.env.DB, `SELECT * FROM user_accounts WHERE user_id=? ORDER BY name`, auth.user.id);
+  const q = (c.req.query('q') || '').trim().toLowerCase();
+  const filtered = q ? rows.filter((r) => String(r.name || '').toLowerCase().includes(q)) : rows;
+  const limit = Math.max(1, Math.min(5000, toInt(c.req.query('limit'), 500)));
+  const offset = Math.max(0, toInt(c.req.query('offset'), 0));
+  const out: any[] = [];
+  for (const row of filtered) {
+    const agg = await one<any>(
+      c.env.DB,
+      `SELECT COUNT(*) AS tx_count,
+         COALESCE(SUM(CASE WHEN tx_type='income' AND (account_sync_id=? OR to_account_sync_id=?) THEN amount
+                           WHEN tx_type='expense' AND (account_sync_id=? OR from_account_sync_id=?) THEN -amount
+                           WHEN tx_type='transfer' AND from_account_sync_id=? THEN -amount
+                           WHEN tx_type='transfer' AND to_account_sync_id=? THEN amount ELSE 0 END),0) AS delta,
+         COALESCE(SUM(CASE WHEN tx_type='income' AND account_sync_id=? THEN amount ELSE 0 END),0) AS income_total,
+         COALESCE(SUM(CASE WHEN tx_type='expense' AND account_sync_id=? THEN amount ELSE 0 END),0) AS expense_total
+       FROM read_tx WHERE ledger_id IN (${ph}) AND (account_sync_id=? OR from_account_sync_id=? OR to_account_sync_id=?)`,
+      row.sync_id, row.sync_id, row.sync_id, row.sync_id, row.sync_id, row.sync_id,
+      row.sync_id, row.sync_id, ...ledgerIds,
+      row.sync_id, row.sync_id, row.sync_id,
+    );
+    const balance = round2(Number(row.initial_balance || 0) + Number(agg?.delta || 0));
+    out.push(mapAccount(row, {
+      ledger_id: '',
+      ledger_name: '',
+      created_by_user_id: auth.user.id,
+      created_by_email: null,
+      tx_count: Number(agg?.tx_count || 0),
+      income_total: round2(Number(agg?.income_total || 0)),
+      expense_total: round2(Number(agg?.expense_total || 0)),
+      balance,
+    }));
   }
-  return c.json([...seen.values()]);
+  return c.json(out.slice(offset, offset + limit));
 });
 
 readRoutes.get('/workspace/categories', async (c) => {
@@ -974,30 +1054,125 @@ function computeAnomalies(series: any[], catByBucket: Map<string, Map<string, nu
 }
 
 /* ------------------------------------------------------------------ */
+/* Annual story                                                        */
+/* ------------------------------------------------------------------ */
+
+readRoutes.get('/ledgers/:id/annual-story', async (c) => {
+  const l = await requireLedger(c.env, c.get('auth').user.id, c.req.param('id'));
+  const year = toInt(c.req.query('year'), 0);
+  const zone = String(c.req.query('zone') || 'UTC');
+  const preview = c.req.query('preview') === 'true';
+  let bounds: ReturnType<typeof annualBounds>;
+  try {
+    bounds = annualBounds(year, l.month_start_day || 1, zone, Date.now());
+  } catch (err) {
+    if (err instanceof AnnualEmptyYear) return c.json(null, 200, { 'Cache-Control': 'private, no-store' });
+    if (err instanceof AnnualProblem) return c.json({ detail: err.message }, 422);
+    throw err;
+  }
+  if (preview && bounds.cutoff < bounds.stop) {
+    return c.json(null, 200, { 'Cache-Control': 'private, no-store' });
+  }
+  const rangeStart = preview ? bounds.start : bounds.priorStart;
+  const rows = await all<any>(
+    c.env.DB,
+    `SELECT tx_type, amount, native_amount, currency_code, happened_at, category_sync_id, category_name, category_kind
+     FROM read_tx
+     WHERE ledger_id = ? AND exclude_from_stats = 0 AND tx_type IN ('income', 'expense')
+       AND happened_at >= ? AND happened_at < ?
+     ORDER BY happened_at ASC`,
+    l.id,
+    new Date(rangeStart).toISOString(),
+    new Date(bounds.cutoff).toISOString(),
+  );
+  if (preview) {
+    const days = new Set<string>();
+    let entries = 0;
+    for (const row of rows) {
+      const at = Date.parse(row.happened_at);
+      if (!Number.isFinite(at) || at < bounds.start || at >= bounds.cutoff) continue;
+      const p = localParts(at, zone);
+      days.add(`${p.y}-${p.mo}-${p.d}`);
+      entries += 1;
+    }
+    return c.json(entries ? { active: days.size, entries } : null, 200, { 'Cache-Control': 'private, no-store' });
+  }
+  const cats = await all<any>(
+    c.env.DB,
+    `SELECT sync_id, name, level, parent_sync_id, parent_name FROM user_categories WHERE user_id = ?`,
+    l.user_id,
+  );
+  const byId = new Map(cats.map((cat) => [String(cat.sync_id), cat]));
+  const storyRows = rows.map((row) => ({
+    tx_type: row.tx_type,
+    amount: Number(row.amount || 0),
+    native_amount: row.native_amount === null || row.native_amount === undefined ? null : Number(row.native_amount),
+    currency_code: row.currency_code,
+    happened_at: row.happened_at,
+    category_id: row.category_sync_id,
+    category_name: row.category_name,
+  }));
+  const resolveCategory = (row: { category_id?: string | null; category_name?: string | null }): string | null => {
+    const cat = row.category_id ? byId.get(String(row.category_id)) : null;
+    if (!cat) return row.category_name || null;
+    if (Number(cat.level || 1) === 2) {
+      const parent = cat.parent_sync_id ? byId.get(String(cat.parent_sync_id)) : null;
+      if (parent?.name) return String(parent.name);
+      if (cat.parent_name) return String(cat.parent_name);
+      return String(cat.name || row.category_name || '未分类');
+    }
+    return String(cat.name || row.category_name || '未分类');
+  };
+  try {
+    const story = buildAnnualStory(
+      storyRows,
+      { currency: l.currency || 'CNY', month_start_day: l.month_start_day || 1 },
+      year,
+      zone,
+      Date.now(),
+      'web',
+      resolveCategory,
+    );
+    return c.json(story, 200, { 'Cache-Control': 'private, no-store' });
+  } catch (err) {
+    if (err instanceof AnnualEmptyYear) return c.json(null, 200, { 'Cache-Control': 'private, no-store' });
+    if (err instanceof AnnualProblem) return c.json({ detail: 'Invalid annual report data' }, 422);
+    throw err;
+  }
+});
+
+/* ------------------------------------------------------------------ */
 /* Net worth                                                           */
 /* ------------------------------------------------------------------ */
 
 readRoutes.get('/workspace/net-worth-history', async (c) => {
+  const auth = c.get('auth');
   const tz = toInt(c.req.query('tz_offset_minutes'), 0);
-  const ledgers = await visibleLedgers(c, c.req.query('ledger_id') || null, c.req.query('user_id') || null);
+  const ledgerId = c.req.query('ledger_id') || null;
+  let ledgers = await visibleLedgers(c, ledgerId, c.req.query('user_id') || null);
+  if (!ledgerId) ledgers = ledgers.filter((l) => l.user_id === auth.user.id);
+  if (!ledgers.length) return c.json({ series: [], multi_currency: false });
+  const acctRows = await all<any>(
+    c.env.DB,
+    `SELECT * FROM user_accounts WHERE user_id=? AND exclude_from_total=0`,
+    auth.user.id,
+  );
   const accountRows = new Map<string, any>();
-  for (const l of ledgers) {
-    const rows = await all<any>(c.env.DB, `SELECT * FROM user_accounts WHERE user_id=?`, l.user_id);
-    for (const r of rows) accountRows.set(r.sync_id, r);
-  }
+  for (const r of acctRows) accountRows.set(r.sync_id, r);
   const ids = ledgers.map((l) => l.id);
   const ph = ids.map(() => '?').join(',');
-  const txs = ids.length
-    ? await all<any>(
-        c.env.DB,
-        `SELECT * FROM read_tx WHERE ledger_id IN (${ph}) ORDER BY happened_at ASC, tx_index ASC`,
-        ...ids,
-      )
-    : [];
-  const profile = await one<any>(c.env.DB, `SELECT primary_currency FROM user_profiles WHERE user_id=?`, c.get('auth').user.id);
-  const currencies = new Set([...accountRows.values()].map((a) => (a.currency || 'CNY').toUpperCase()));
+  const txs = await all<any>(
+    c.env.DB,
+    `SELECT * FROM read_tx WHERE ledger_id IN (${ph}) ORDER BY happened_at ASC, tx_index ASC`,
+    ...ids,
+  );
+  const profile = await one<any>(c.env.DB, `SELECT primary_currency FROM user_profiles WHERE user_id=?`, auth.user.id);
+  const currencies = new Set(
+    [...accountRows.values()].map((a) => String(a.currency || 'CNY').trim().toUpperCase() || 'CNY'),
+  );
   const multi = currencies.size > 1;
-  const base = (profile?.primary_currency || (multi ? '' : [...currencies][0] || '') || '').toUpperCase();
+  let base = String(profile?.primary_currency || '').trim().toUpperCase();
+  if (!base && currencies.size === 1) base = [...currencies][0] || '';
   const rates = await buildRates(c.env, base);
   const accounts = [...accountRows.values()];
   const init: Record<string, number> = {};
@@ -1006,43 +1181,85 @@ readRoutes.get('/workspace/net-worth-history', async (c) => {
     init[a.sync_id] = Number(a.initial_balance || 0);
     bal[a.sync_id] = Number(a.initial_balance || 0);
   }
-  const months = new Map<string, { assets: number; liabilities: number }>();
   const isLiab = (sid: string) => {
     const a = accountRows.get(sid);
     return a?.account_type === 'credit_card' || a?.account_type === 'loan';
   };
   const convert = (sid: string, amount: number) => {
     const a = accountRows.get(sid);
-    const ccy = (a?.currency || base || 'CNY').toUpperCase();
+    const ccy = String(a?.currency || base || 'CNY').trim().toUpperCase() || 'CNY';
     if (!base) return 0;
     if (ccy === base) return amount;
     return amount * (rates.get(`${ccy}:${base}`) || 0);
   };
-  const snapshot = (bucket: string) => {
+  const net = () => {
     let assets = 0;
     let liabilities = 0;
     for (const [sid, v] of Object.entries(bal)) {
       if (!accountRows.has(sid)) continue;
       const val = convert(sid, v);
-      if (isLiab(sid)) liabilities += val;
+      if (isLiab(sid) && val <= 0) liabilities += val;
       else assets += val;
     }
-    months.set(bucket, { assets: round2(assets), liabilities: round2(liabilities) });
+    return { assets: round2(assets), liabilities: round2(liabilities) };
   };
+  const series: any[] = [];
+  let lastBucket: string | null = null;
   for (const tx of txs) {
+    if (!tx.happened_at) continue;
+    const bucket = monthKey(tx.happened_at, tz, 1);
+    if (lastBucket !== null && bucket !== lastBucket) {
+      const v = net();
+      series.push({ bucket: lastBucket, assets: v.assets, liabilities: v.liabilities, net_worth: round2(v.assets + v.liabilities) });
+    }
     const amt = Number(tx.amount || 0);
     if (tx.tx_type === 'income' && tx.account_sync_id) bal[tx.account_sync_id] = (bal[tx.account_sync_id] || 0) + amt;
     else if (tx.tx_type === 'expense' && tx.account_sync_id) bal[tx.account_sync_id] = (bal[tx.account_sync_id] || 0) - amt;
     else if (tx.tx_type === 'transfer') {
-      if (tx.from_account_sync_id) bal[tx.from_account_sync_id] = (bal[tx.from_account_sync_id] || 0) - amt;
-      if (tx.to_account_sync_id) bal[tx.to_account_sync_id] = (bal[tx.to_account_sync_id] || 0) + amt;
+      const from = tx.from_account_sync_id || tx.account_sync_id;
+      const to = tx.to_account_sync_id;
+      if (from) bal[from] = (bal[from] || 0) - amt;
+      if (to) bal[to] = (bal[to] || 0) + amt;
     }
-    snapshot(monthKey(tx.happened_at, tz, 1));
+    lastBucket = bucket;
   }
-  snapshot(monthKey(new Date().toISOString(), tz, 1));
-  const series = [...months.entries()]
-    .sort((a, b) => (a[0] < b[0] ? -1 : 1))
-    .map(([bucket, v]) => ({ bucket, assets: v.assets, liabilities: v.liabilities, net_worth: round2(v.assets - v.liabilities) }));
+  if (lastBucket !== null) {
+    const v = net();
+    series.push({ bucket: lastBucket, assets: v.assets, liabilities: v.liabilities, net_worth: round2(v.assets + v.liabilities) });
+  }
+  const nowBucket = monthKey(new Date().toISOString(), tz, 1);
+  if (!series.length && accounts.length) {
+    const v = net();
+    series.push({ bucket: nowBucket, assets: v.assets, liabilities: v.liabilities, net_worth: round2(v.assets + v.liabilities) });
+  }
+  // Fill sparse months so the trend carries each balance forward.
+  if (series.length) {
+    const sparse = new Map(series.map((item) => [item.bucket, item]));
+    const firstYm = series[0].bucket as string;
+    const endYm = (series[series.length - 1].bucket as string) >= nowBucket ? series[series.length - 1].bucket : nowBucket;
+    const [sy, sm] = firstYm.split('-').map(Number);
+    const [ey, em] = String(endYm).split('-').map(Number);
+    let y = sy;
+    let m = sm;
+    const filled: any[] = [];
+    let prev: any = null;
+    while (y < ey || (y === ey && m <= em)) {
+      const ym = `${y}-${String(m).padStart(2, '0')}`;
+      const hit = sparse.get(ym);
+      if (hit) {
+        prev = hit;
+        filled.push(hit);
+      } else if (prev) {
+        filled.push({ ...prev, bucket: ym });
+      }
+      m += 1;
+      if (m > 12) {
+        m = 1;
+        y += 1;
+      }
+    }
+    series.splice(0, series.length, ...filled);
+  }
   return c.json({ series, multi_currency: multi });
 });
 
@@ -1156,9 +1373,34 @@ readRoutes.get('/workspace/attachments', async (c) => {
   });
 });
 
-function budgetPeriod(now: Date, monthStartDay: number, tzRaw?: string) {
+function budgetPeriodZoned(nowMs: number, monthStartDay: number, tzRaw?: string, timeZone?: string | null) {
+  if (timeZone) {
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone }).format(new Date(nowMs));
+    } catch {
+      throw new HttpError(422, 'Invalid time zone');
+    }
+    const p = localParts(nowMs, timeZone);
+    let y = p.y;
+    let m = p.mo;
+    if (p.d < monthStartDay) {
+      m -= 1;
+      if (m === 0) {
+        m = 12;
+        y -= 1;
+      }
+    }
+    const startWall: Wall = { y, mo: m, d: monthStartDay, h: 0, mi: 0, s: 0 };
+    const endWall: Wall = m === 12
+      ? { y: y + 1, mo: 1, d: monthStartDay, h: 0, mi: 0, s: 0 }
+      : { y, mo: m + 1, d: monthStartDay, h: 0, mi: 0, s: 0 };
+    const s = localCandidates(startWall, timeZone)[0];
+    const e = localCandidates(endWall, timeZone)[0];
+    if (s === undefined || e === undefined) throw new HttpError(422, 'Invalid time zone');
+    return { start: new Date(s).toISOString(), end: new Date(e).toISOString() };
+  }
   const tz = toInt(tzRaw, 0);
-  const local = new Date(now.getTime() + tz * 60000);
+  const local = new Date(nowMs + tz * 60000);
   let y = local.getUTCFullYear();
   let m = local.getUTCMonth();
   if (local.getUTCDate() < monthStartDay) {

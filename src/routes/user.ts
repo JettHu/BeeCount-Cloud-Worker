@@ -198,6 +198,54 @@ userRoutes.get('/devices/:id/sync-health', readScope, async (c) => {
   });
 });
 
+userRoutes.post('/profile/annual-reminder', writeScope, async (c) => {
+  const auth = c.get('auth');
+  const body = await readBody(c);
+  const action = String(body.action || '');
+  if (!['status', 'claim', 'hide', 'view', 'mute', 'enable', 'undo'].includes(action)) {
+    throw new HttpError(422, 'Invalid annual reminder action');
+  }
+  const year = toInt(body.year, 0);
+  if (year < 1901 || year > 9997) throw new HttpError(422, 'Invalid year');
+  let granted = false;
+  if (action !== 'status') {
+    await run(c.env.DB, `INSERT OR IGNORE INTO annual_reminders (user_id) VALUES (?)`, auth.user.id);
+    if (action === 'claim') {
+      const res = await run(
+        c.env.DB,
+        `UPDATE annual_reminders SET shown_year=?, shown_at=?
+         WHERE user_id=? AND muted=0 AND shown_year<? AND hidden_year<? AND viewed_year<?`,
+        year, Date.now(), auth.user.id, year, year, year,
+      );
+      granted = Number(res.meta?.changes || 0) === 1;
+    } else if (action === 'hide') {
+      await run(c.env.DB, `UPDATE annual_reminders SET hidden_year=? WHERE user_id=? AND hidden_year<?`, year, auth.user.id, year);
+    } else if (action === 'view') {
+      await run(c.env.DB, `UPDATE annual_reminders SET viewed_year=? WHERE user_id=? AND viewed_year<?`, year, auth.user.id, year);
+    } else if (action === 'enable') {
+      await c.env.DB.batch([
+        c.env.DB.prepare(`UPDATE annual_reminders SET hidden_year=shown_year WHERE user_id=? AND hidden_year<shown_year`).bind(auth.user.id),
+        c.env.DB.prepare(`UPDATE annual_reminders SET muted=0 WHERE user_id=?`).bind(auth.user.id),
+      ]);
+    } else {
+      await run(c.env.DB, `UPDATE annual_reminders SET muted=? WHERE user_id=?`, action === 'mute' ? 1 : 0, auth.user.id);
+    }
+  }
+  const row = await one<any>(c.env.DB, `SELECT * FROM annual_reminders WHERE user_id=?`, auth.user.id);
+  return json(
+    {
+      granted,
+      muted: !!row?.muted,
+      shownYear: Number(row?.shown_year || 0),
+      shownAt: Number(row?.shown_at || 0),
+      viewedYear: Number(row?.viewed_year || 0),
+      hiddenYear: Number(row?.hidden_year || 0),
+    },
+    200,
+    { 'Cache-Control': 'private, no-store' },
+  );
+});
+
 userRoutes.get('/profile/mcp-calls', async () => json({ items: [], total: 0 }));
 
 /* ------------------------------------ pats ---------------------------------- */

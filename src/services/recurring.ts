@@ -43,7 +43,7 @@ export type RuleData = {
   creation_hash?: string;
 };
 
-type Wall = { y: number; mo: number; d: number; h: number; mi: number; s: number };
+export type Wall = { y: number; mo: number; d: number; h: number; mi: number; s: number };
 type LocalOccurrence = { sync_id: string; date: string };
 
 const pad2 = (n: number) => String(n).padStart(2, '0');
@@ -61,7 +61,7 @@ function cleanTz(tz: string): string {
 
 const formatterCache = new Map<string, Intl.DateTimeFormat>();
 
-function localParts(ms: number, tz: string): Wall {
+export function localParts(ms: number, tz: string): Wall {
   let formatter = formatterCache.get(tz);
   if (!formatter) {
     formatter = new Intl.DateTimeFormat('en-CA', {
@@ -219,7 +219,7 @@ function endBoundary(data: RuleData): number | null {
   return parseDateBoundary(data.rule.ends_at, data.rule.time_zone, true);
 }
 
-function nextOccurrence(data: RuleData, index: number, earliestMs?: number): { index: number; due: number | null } {
+export function nextOccurrence(data: RuleData, index: number, earliestMs?: number): { index: number; due: number | null } {
   const end = endBoundary(data);
   for (let i = index; i < index + 50000; i++) {
     const due = occurrence(data, i);

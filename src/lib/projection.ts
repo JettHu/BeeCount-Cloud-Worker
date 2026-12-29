@@ -63,18 +63,18 @@ async function applyAccount(env: Env, userId: string, sid: string, ch: ChangeInp
   await run(
     env.DB,
     `INSERT INTO user_accounts
-      (user_id,sync_id,name,account_type,currency,initial_balance,note,credit_limit,billing_day,payment_due_day,billing_day_rule,bank_name,card_last_four,hidden,source_change_id)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      (user_id,sync_id,name,account_type,currency,initial_balance,note,credit_limit,billing_day,payment_due_day,billing_day_rule,bank_name,card_last_four,hidden,exclude_from_total,source_change_id)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
      ON CONFLICT(user_id,sync_id) DO UPDATE SET
        name=excluded.name, account_type=excluded.account_type, currency=excluded.currency,
        initial_balance=excluded.initial_balance, note=excluded.note, credit_limit=excluded.credit_limit,
        billing_day=excluded.billing_day, payment_due_day=excluded.payment_due_day, billing_day_rule=excluded.billing_day_rule, bank_name=excluded.bank_name,
-       card_last_four=excluded.card_last_four, hidden=excluded.hidden, source_change_id=excluded.source_change_id`,
+       card_last_four=excluded.card_last_four, hidden=excluded.hidden, exclude_from_total=excluded.exclude_from_total, source_change_id=excluded.source_change_id`,
     userId,
     sid,
     name,
-    p.type ?? existing?.account_type ?? null,
-    p.currency ?? existing?.currency ?? null,
+    p.type !== undefined ? (String(p.type ?? '').trim() || null) : (existing?.account_type ?? null),
+    p.currency !== undefined ? (String(p.currency ?? '').trim().toUpperCase() || null) : (existing?.currency ?? null),
     p.initialBalance ?? existing?.initial_balance ?? null,
     p.note !== undefined ? p.note : (existing?.note ?? null),
     p.creditLimit !== undefined ? p.creditLimit : (existing?.credit_limit ?? null),
@@ -86,6 +86,7 @@ async function applyAccount(env: Env, userId: string, sid: string, ch: ChangeInp
     p.bankName !== undefined ? p.bankName : (existing?.bank_name ?? null),
     p.cardLastFour !== undefined ? p.cardLastFour : (existing?.card_last_four ?? null),
     p.hidden !== undefined ? sqlBool(p.hidden) : (existing?.hidden ?? 0),
+    p.excludeFromTotal !== undefined ? sqlBool(p.excludeFromTotal) : (existing?.exclude_from_total ?? 0),
     ch.changeId,
   );
 }

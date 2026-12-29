@@ -32,7 +32,7 @@ describe('1.12.0 upgrade features', () => {
     device = reg.body.device_id;
     const version = await call('/version');
     expect(version.body.min_app_version).toBe('4.0.0');
-    expect(version.body.recommended_app_version).toBe('4.2.0');
+    expect(version.body.recommended_app_version).toBe('4.3.0');
     expect((await call('/write/ledgers', { method: 'POST', body: JSON.stringify({ ledger_id: 'b112', ledger_name: 'B112', currency: 'CNY' }) }, token)).status).toBe(200);
   });
 

@@ -5,6 +5,7 @@ import { all, one, run } from '../lib/db';
 import { broadcastToLedger } from '../lib/changes';
 import { HttpError, json, nowIso, toInt } from '../lib/util';
 import { requireLedger } from '../lib/ledger';
+import { enforceInviteRateLimit, isValidInviteCodeFormat, normalizeInviteCode, recordInviteFailure } from '../services/invite-rate-limit';
 
 export const sharingRoutes = new Hono<AppContext>();
 
@@ -123,7 +124,8 @@ sharingRoutes.delete('/ledgers/:id/invites/:code', writeScope, async (c) => {
 });
 
 async function loadInvite(c: any, codeRaw: string) {
-  const code = String(codeRaw || '').replace(/[\s-]/g, '').toUpperCase();
+  const code = normalizeInviteCode(codeRaw);
+  if (!isValidInviteCodeFormat(code)) throw new HttpError(404, 'Invalid or expired invite');
   const invite = await one<any>(c.env.DB, `SELECT * FROM ledger_invites WHERE code = ?`, code);
   if (!invite) throw new HttpError(404, 'Invite not found');
   if (new Date(invite.expires_at).getTime() < Date.now()) throw new HttpError(404, 'Invite expired');
@@ -134,7 +136,17 @@ async function loadInvite(c: any, codeRaw: string) {
 }
 
 sharingRoutes.post('/invites/:code/preview', async (c) => {
-  const { code, invite, ledger } = await loadInvite(c, c.req.param('code')!);
+  const auth = c.get('auth');
+  const limited = await enforceInviteRateLimit(c.env, c, auth.user.id);
+  if (limited) return limited;
+  let loaded: Awaited<ReturnType<typeof loadInvite>>;
+  try {
+    loaded = await loadInvite(c, c.req.param('code')!);
+  } catch (err) {
+    await recordInviteFailure(c.env, c, auth.user.id);
+    throw err;
+  }
+  const { code, invite, ledger } = loaded;
   const inviter = await one<any>(
     c.env.DB,
     `SELECT u.email, p.display_name FROM users u LEFT JOIN user_profiles p ON p.user_id=u.id WHERE u.id = ?`,
@@ -153,7 +165,16 @@ sharingRoutes.post('/invites/:code/preview', async (c) => {
 
 sharingRoutes.post('/invites/:code/accept', writeScope, async (c) => {
   const auth = c.get('auth');
-  const { invite, ledger } = await loadInvite(c, c.req.param('code')!);
+  const limited = await enforceInviteRateLimit(c.env, c, auth.user.id);
+  if (limited) return limited;
+  let loaded: Awaited<ReturnType<typeof loadInvite>>;
+  try {
+    loaded = await loadInvite(c, c.req.param('code')!);
+  } catch (err) {
+    await recordInviteFailure(c.env, c, auth.user.id);
+    throw err;
+  }
+  const { invite, ledger } = loaded;
   const existing = await one<any>(c.env.DB, `SELECT * FROM ledger_members WHERE ledger_id = ? AND user_id = ?`, ledger.id, auth.user.id);
   if (!existing) {
     const count = await one<{ n: number }>(c.env.DB, `SELECT COUNT(*) AS n FROM ledger_members WHERE ledger_id = ?`, ledger.id);
@@ -337,6 +358,7 @@ sharingRoutes.get('/ledgers/:id/shared-resources', async (c) => {
   const auth = c.get('auth');
   const ledger = await requireLedger(c.env, auth.user.id, c.req.param('id')!);
   const owner = ledger.user_id;
+  const isOwner = (ledger.role || 'viewer') === 'owner';
   const cats = await all<any>(c.env.DB, `SELECT * FROM user_categories WHERE user_id = ? ORDER BY sort_order ASC`, owner);
   const accts = await all<any>(c.env.DB, `SELECT * FROM user_accounts WHERE user_id = ? ORDER BY name`, owner);
   const tags = await all<any>(c.env.DB, `SELECT * FROM user_tags WHERE user_id = ? ORDER BY name`, owner);
@@ -360,7 +382,7 @@ sharingRoutes.get('/ledgers/:id/shared-resources', async (c) => {
       name: r.name,
       account_type: r.account_type,
       currency: r.currency,
-      initial_balance: r.initial_balance,
+      initial_balance: isOwner ? r.initial_balance : 0.0,
       note: r.note,
       credit_limit: r.credit_limit,
       billing_day: r.billing_day,
@@ -368,6 +390,8 @@ sharingRoutes.get('/ledgers/:id/shared-resources', async (c) => {
       billing_day_rule: r.billing_day_rule ?? null,
       bank_name: r.bank_name,
       card_last_four: r.card_last_four,
+      hidden: !!r.hidden,
+      exclude_from_total: !!r.exclude_from_total,
     })),
     tags: tags.map((r) => ({ sync_id: r.sync_id, name: r.name, color: r.color })),
   });

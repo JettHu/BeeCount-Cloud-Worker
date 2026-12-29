@@ -1,8 +1,8 @@
-const FALLBACK_VERSION = '1.11.0';
+const FALLBACK_VERSION = '1.13.0';
 const DEFAULT_MIN_APP_VERSION = '4.0.0';
-const DEFAULT_RECOMMENDED_APP_VERSION = '4.2.0';
+const DEFAULT_RECOMMENDED_APP_VERSION = '4.3.0';
 
-export const APP_VERSION = '1.12.0';
+export const APP_VERSION = '1.13.0';
 export const APP_NAME = 'BeeCount Cloud';
 export const APP_VERSION_HEADER = 'X-BeeCount-App-Version';
 
