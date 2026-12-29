@@ -65,6 +65,31 @@ type Tab = 'remotes' | 'schedules' | 'runs'
  * 进度条;'backup_status' 终态后清掉进度并 refresh runs 列表。
  */
 export function AdminBackupPage() {
+  const { token } = useAuth()
+  const [state, update] = useState<{managed:boolean; status?:string; lastUpload?:string; updated?:string}>()
+  useEffect(() => {
+    const controller = new AbortController()
+    fetch('/api/v1/admin/backup/system-status', {
+      headers: {Authorization: 'Bearer ' + token}, signal: controller.signal,
+    }).then(r => r.ok ? r.json() : {managed:false}).then(update).catch(() => update({managed:false}))
+    return () => controller.abort()
+  }, [token])
+  if (!state) return <p>正在加载备份状态…</p>
+  if (!state.managed) return <WorkerBackupPage />
+  const stale = state.updated && Date.now() - Date.parse(state.updated) > 26*3600000
+  return <section className="space-y-4 p-6">
+    <h2 className="text-xl font-semibold">服务器备份</h2>
+    <p>每天北京时间 04:00 自动创建加密快照。本机保留两份，坚果云保留最近 14 份成功备份。</p>
+    <p>{state.status === 'uploaded' ? '坚果云上传成功' : state.status === 'local-only' ?
+      '仅完成本地备份，坚果云还未配置。' : state.status === 'failed' ? '备份失败，请检查服务器任务日志。' : '等待首次备份。'}</p>
+    {stale && <p role="alert">已超过 26 小时未更新，请检查定时任务。</p>}
+    {state.updated && <p>最近执行时间 {new Date(state.updated).toLocaleString()}</p>}
+    {state.lastUpload && <p>最近上传版本 {state.lastUpload}（UTC）</p>}
+    <a className="underline" href="https://github.com/JettHu/BeeCount-Cloud-Worker/tree/feat/bun-sqlite-hk">查看本版本源码</a>
+  </section>
+}
+
+function WorkerBackupPage() {
   const t = useT()
   const toast = useToast()
   const { token } = useAuth()

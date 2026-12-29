@@ -1,3 +1,5 @@
+> **Bun + SQLite 自托管分支** · [原生服务、实时同步、加密备份与恢复说明](deploy/README.md) · 以下保留上游 Workers 文档。
+
 # BeeCount Cloud · Workers Edition
 
 把 [BeeCount-Cloud](https://github.com/TNT-Likely/BeeCount-Cloud) **1.13.0** 的后端搬到 Cloudflare Workers 免费档：

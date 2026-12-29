@@ -565,8 +565,11 @@ function backupRemoteId(c: any): number {
   return id;
 }
 
-adminRoutes.get('/backup/rclone-config', async () => json({ configured: true, remotes: [builtinBackupRemote()] }));
-adminRoutes.get('/backup/remotes', async () => json([builtinBackupRemote()]));
+adminRoutes.get('/backup/system-status', async (c) =>
+  json(c.env.backupStatus ? await c.env.backupStatus() : { managed: false }));
+adminRoutes.get('/backup/rclone-config', async (c) => json(c.env.SYSTEM_BACKUP ?
+  {configured:false,remotes:[]} : { configured: true, remotes: [builtinBackupRemote()] }));
+adminRoutes.get('/backup/remotes', async (c) => json(c.env.SYSTEM_BACKUP ? [] : [builtinBackupRemote()]));
 adminRoutes.post('/backup/remotes', async () => {
   throw new HttpError(501, 'Only the built-in Cloudflare R2 backup target is available in the Workers build.');
 });

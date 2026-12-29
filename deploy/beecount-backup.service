@@ -12,6 +12,6 @@ MemoryMax=192M
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
-ReadWritePaths=/var/backups/beecount
+ReadWritePaths=/var/backups/beecount /var/lib/beecount-status
 NoNewPrivileges=yes
 TimeoutStartSec=45min

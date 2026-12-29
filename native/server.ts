@@ -43,7 +43,11 @@ const ASSETS={
 };
 const local=config.TEST_LOOPBACK==='1';
 const env={DB,BUCKET,SYNC_HUB,ASSETS,JWT_SECRET:key,ALLOW_REGISTRATION:local?'true':'false',
-  SYSTEM_BACKUP:true,APP_NAME:'BeeCount Cloud',APP_VERSION:'1.13.0-worker.0'} as unknown as Env;
+  SYSTEM_BACKUP:true,
+  async backupStatus(){
+    const status=Bun.file('/var/lib/beecount-status/state.json');
+    return {managed:true,...(await status.exists()?await status.json():{})};
+  },APP_NAME:'BeeCount Cloud',APP_VERSION:'1.13.0-worker.0'} as unknown as Env;
 if(process.argv.includes('--init-admin')){
   const [email,password]=(await Bun.stdin.text()).trim().split('\n');
   if(!email?.includes('@')||password?.length<16||!password)throw Error('Invalid admin input');
@@ -75,6 +79,9 @@ const server=Bun.serve<Client>({
     req.headers.set('x-forwarded-for',ip);
     const res=await worker.fetch(req,env,ctx);
     res.headers.set('X-Content-Type-Options','nosniff');
+    if(url.pathname.startsWith('/api/v1/attachments/')||url.pathname.startsWith('/api/v1/profile/avatar/'))
+      res.headers.set('Content-Security-Policy',"default-src 'none'; sandbox");
+    res.headers.set('Link','<https://github.com/JettHu/BeeCount-Cloud-Worker/tree/feat/bun-sqlite-hk>; rel="source"');
     res.headers.set('Referrer-Policy','no-referrer');
     if(url.pathname.startsWith('/api/'))res.headers.set('Cache-Control','no-store');
     return res;
